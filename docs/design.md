@@ -2,7 +2,7 @@
 
 Status: design agreed on 2026-11-25 in a conversation held in the RAG Web project. Building follows the order in
 section 13; layer 1 (Foundations) and layer 2 (Accounts and authentication) were built on 2026-11-26, and layer 3
-(Configuration as data), layer 4 (Documents and indexes) and layer 5 (Retrieval endpoint) on 2026-11-27. Every session
+(Configuration as data), layer 4 (Documents and indexes) and layer 5 (Retrieval endpoint) on 2026-11-27; the harness reports its metrics by question type since 2026-12-11. Every session
 and agent working on RAG Lab reads this file first. Decisions change only with the owner's approval, and
 each change is recorded here.
 
@@ -228,6 +228,14 @@ Built in layer 5 (decided by the owner on 2026-11-27, with the plan): the retrie
 - **Models.** The harness records the model digests at the start and the end of a sweep (see section 4). It reads the model server through its own `OLLAMA_BASE_URL`, and that address is not checked against the API's: both must point at the same Ollama.
 - **The vector index.** The harness records the search time per index next to the embedding and total times, on the largest index (about 2,000 chunks at size 300). That answers layer 4's D12 (section 4) with numbers; the owner decides after E1.
 
+Changed on 2026-12-11 (question types, approved by the owner with the plan): a case may carry an optional `questionType` (`direct`, `paraphrase`, `two-passage`, `cross-reference` or `unanswerable`), and the harness reports its retrieval metrics per type as well as overall. The Spanish evaluation sets carry it; the loader of RAG1's format still reads a set without it.
+
+- **Values.** Exactly one of the five, as written (no trimming, no case folding, no null); anything else is refused naming the case id and never repeating the value. A set gives a type to all its cases or to none (a mixed set is refused, naming the untyped ids, even with `--questions`). `unanswerable` if and only if `unanswerable: true`; `two-passage` and `cross-reference` need at least two evidence passages. A set without types gives no per-type numbers and no "untyped" group.
+- **Results.** `summary.json`: `sizes["<size>"].byType["<type>"]` (the last key; `null` for an untyped set) with the overall's recall keys but no latency or tokens; the groups come in the fixed order above, built from the closed list in the code and never from keys in a file. A type with no case in the sweep is left out; a type whose cases all failed at a size stays, with their ids in `failed`. `manifest.json`: `set.questionTypes` (the sweep's cases per type, or `null`). Every `runs.jsonl` line carries `questionType` (`null` for an untyped set). The `runs` table does not learn the type; layer 10 can join result lines to runs by `runId`. No format version field: only keys were added, and an old file is told apart by the missing keys.
+- **Printed.** Per size, `  by question type:` and one compact line per type (hit@k; for `unanswerable`, the default searches that found nothing and the top-1 score), the detail only in `summary.json`. The size line and each type line end with `, failed: <n>` when searches or index builds failed. `--check` prints one line per type present, or "Question types: none in this set".
+- **Safety.** The loader refuses a case id with a control character (U+0000 to U+001F, U+007F to U+009F), naming the case by its position and never echoing the id; the orchestrator chose that class without asking, and the owner can reverse it.
+- **Charts.** The shape is meant for the playground analytics of layer 10 to read directly; no chart is built now.
+
 ## 8. Agent team
 
 Development agents run on Claude models, not on the local models.
@@ -446,7 +454,10 @@ The skills were copied from RAG Web unchanged, except for these changes:
   admission and a deadline shared by every step, a usage table that the daily cap counts (and not the results table),
   an HMAC hash of user text, NaN guards, a re-check after the model call, a limiter keyed by user id alone, a result
   table that is insert-only with `SET NULL` foreign keys, overrides that forbid the settings that do not apply, the
-  rule that no log takes an error object (checked by a scan), and the rules of `src/eval/`.
+  rule that no log takes an error object (checked by a scan), and the rules of `src/eval/`;
+- with the question types (2026-12-11) the structure skill's `src/eval/` rule gained: a label from private data that
+  reaches results comes from a closed list in the code, and the loader refuses any other value naming the case and
+  never echoing the value.
 
 `CLAUDE.md` is RAG Web's standards with a RAG Lab section on top: the loops, the approval gates, GitHub, private
 data and the hooks.
