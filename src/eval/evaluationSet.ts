@@ -6,7 +6,17 @@ import { documentNameForIndexPath } from "./dataPaths.js";
 // the passage of the document that holds the evidence. The harness uses only what retrieval needs and ignores the rest (the expected
 // answer, the phrases the answer must include, the page and the section), so a set of RAG1 loads as it is.
 //
-// Questions and passages are private data. A refusal here names the cases by their ids and never quotes a question, an answer or a passage.
+// A case may also say what kind of question it is (the optional field questionType), so the harness can report its metrics by type. The
+// five types are fixed, in a fixed order; a set gives a type to all its cases or to none, and a case is typed unanswerable if and only if
+// it says unanswerable: true.
+//
+// Questions and passages are private data. A refusal here names the cases by their ids and never quotes a question, an answer, a passage
+// or the value of a questionType.
+
+// the kinds of question, in the order every report lists them
+export const QUESTION_TYPES = ["direct", "paraphrase", "two-passage", "cross-reference", "unanswerable"] as const;
+
+export type QuestionType = (typeof QUESTION_TYPES)[number];
 
 export interface EvaluationCase {
     id: string;
@@ -17,6 +27,8 @@ export interface EvaluationCase {
     answerable: boolean;
     // the passages of the evidence: evidence.quote, then each additional quote; empty for an unanswerable case
     evidence: string[];
+    // the kind of question, exactly as written in the set; null for a case that has none
+    questionType: QuestionType | null;
 }
 
 export interface LoadedEvaluationSet {
@@ -54,9 +66,28 @@ const readEvidence = (evidence: unknown): { quotes: string[] } | { problem: stri
     return { quotes };
 };
 
+const isQuestionType = (value: unknown): value is QuestionType => QUESTION_TYPES.some((type) => type === value);
+
+// How many cases of each type, keyed in the fixed order and only for the types that have a case; null when no case has a type.
+export const countQuestionTypes = (cases: EvaluationCase[]): Partial<Record<QuestionType, number>> | null => {
+    const counts: Partial<Record<QuestionType, number>> = {};
+
+    for (const type of QUESTION_TYPES) {
+        const count = cases.filter((item) => item.questionType === type).length;
+
+        if (count > 0) {
+            counts[type] = count;
+        }
+    }
+
+    return Object.keys(counts).length === 0 ? null : counts;
+};
+
 // Reads the set at `filePath`. Rejects, with every problem listed and each case named by its id (or by its position when it has none),
 // for a file that is not JSON, one without a list of cases, a case without an id, an indexPath or a question, an answerable case
-// without a quote, an indexPath that does not give a safe document name, and an id that two cases share.
+// without a quote, an indexPath that does not give a safe document name, an id that two cases share, a questionType that is not one of
+// the five (the value is never repeated), a set that gives a type to some of its cases only, a type unanswerable that does not match
+// unanswerable: true, and a two-passage or cross-reference case with fewer than two passages.
 export const loadEvaluationSet = async (filePath: string): Promise<LoadedEvaluationSet> => {
     const bytes = await readFile(filePath);
     const sha256 = createHash("sha256").update(bytes).digest("hex");
@@ -76,6 +107,8 @@ export const loadEvaluationSet = async (filePath: string): Promise<LoadedEvaluat
     const problems: string[] = [];
     const cases: EvaluationCase[] = [];
     const seen = new Set<string>();
+    // the ids of the cases that have a questionType field, valid or not
+    const typed = new Set<string>();
 
     for (const [position, raw] of (parsed.cases as unknown[]).entries()) {
         if (!isRecord(raw)) {
@@ -115,6 +148,7 @@ export const loadEvaluationSet = async (filePath: string): Promise<LoadedEvaluat
 
         const answerable = raw.unanswerable !== true;
         let evidence: string[] = [];
+        let evidenceRead = !answerable;
 
         if (answerable) {
             const read = readEvidence(raw.evidence);
@@ -123,12 +157,43 @@ export const loadEvaluationSet = async (filePath: string): Promise<LoadedEvaluat
                 problems.push(`case ${id} ${read.problem}`);
             } else {
                 evidence = read.quotes;
+                evidenceRead = true;
             }
         }
 
-        if (document !== "" && isText(raw.question) && (!answerable || evidence.length > 0)) {
-            cases.push({ id, question: raw.question, document, answerable, evidence });
+        // the type is whatever is written, or null when the field is missing; anything else is refused without repeating it
+        let questionType: QuestionType | null = null;
+
+        if (raw.questionType !== undefined) {
+            typed.add(id);
+
+            if (isQuestionType(raw.questionType)) {
+                questionType = raw.questionType;
+            } else {
+                problems.push(`case ${id} has a questionType that is not one of ${QUESTION_TYPES.join(", ")}`);
+            }
         }
+
+        if (questionType === "unanswerable" && answerable) {
+            problems.push(`case ${id} has the questionType unanswerable but does not say unanswerable: true`);
+        }
+
+        if (questionType !== null && questionType !== "unanswerable" && !answerable) {
+            problems.push(`case ${id} says unanswerable: true but has a questionType other than unanswerable`);
+        }
+
+        if ((questionType === "two-passage" || questionType === "cross-reference") && answerable && evidenceRead && evidence.length < 2) {
+            problems.push(`case ${id} has the questionType ${questionType} but fewer than two evidence passages`);
+        }
+
+        if (document !== "" && isText(raw.question) && (!answerable || evidence.length > 0)) {
+            cases.push({ id, question: raw.question, document, answerable, evidence, questionType });
+        }
+    }
+
+    // a set gives a type to all of its cases or to none, whatever the questions asked for later
+    if (typed.size > 0 && typed.size < seen.size) {
+        problems.push(`questionType is given to ${typed.size} of ${seen.size} cases; these have none: ${[...seen].filter((id) => !typed.has(id)).join(", ")}`);
     }
 
     if (problems.length > 0) {

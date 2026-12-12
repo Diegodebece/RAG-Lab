@@ -14,7 +14,7 @@ import type { ApiClient } from "./apiClient.js";
 import { assertDataDirectory, createSweepFolder, documentFilePath, setFilePath } from "./dataPaths.js";
 import { chunksOverlapping, computeChunkSpans, findEvidenceOccurrences } from "./evidence.js";
 import type { Span } from "./evidence.js";
-import { loadEvaluationSet } from "./evaluationSet.js";
+import { QUESTION_TYPES, countQuestionTypes, loadEvaluationSet } from "./evaluationSet.js";
 import type { EvaluationCase } from "./evaluationSet.js";
 import { applyMinScore, findRank } from "./metrics.js";
 import type { Match } from "./metrics.js";
@@ -30,6 +30,11 @@ import type { RunLine, SearchTimings, Summary } from "./results.js";
 // The results hold ids and numbers, and the names of the documents (the file names of the owner's own documents). They go only to the
 // private data folder and to the operator's terminal: never to the repository, a commit or a pull request. A question, a passage of the
 // evidence or a piece of a document is never written to a file or printed, and neither is the password or the token.
+//
+// A case of the set may have a question type (direct, paraphrase, two-passage, cross-reference, unanswerable). Each line of runs.jsonl
+// carries the type of its case, summary.json and the printed summary give the metrics by type as well as overall, manifest.json counts the
+// types of the cases of the sweep (after questionIds), and --check prints how many cases each type has. The loader refuses a set whose
+// types are not valid, before any request.
 
 export interface RetrievalSweepOptions {
     // where the API listens, and the harness account
@@ -290,6 +295,22 @@ const printCheck = (prepared: Prepared, output: (line: string) => void): void =>
     const answerable = prepared.cases.filter((entry) => entry.item.answerable).length;
 
     output(`Check: ${prepared.cases.length} cases (${answerable} answerable), ${prepared.documents.size} documents, sizes ${prepared.sizes.join(", ")}`);
+
+    const typeCounts = countQuestionTypes(prepared.cases.map((entry) => entry.item));
+
+    if (typeCounts === null) {
+        output("Question types: none in this set");
+    } else {
+        for (const type of QUESTION_TYPES) {
+            const ofType = prepared.cases.filter((entry) => entry.item.questionType === type);
+
+            if (ofType.length > 0) {
+                const notFound = ofType.filter((entry) => entry.item.answerable && !entry.found).length;
+
+                output(`Question type ${type}: ${ofType.length} cases, ${ofType.filter((entry) => entry.item.answerable).length} answerable, evidence not found for ${notFound}`);
+            }
+        }
+    }
 
     for (const document of prepared.documents.values()) {
         output(`Document ${document.name}: ${document.text.length} characters; chunks ${prepared.sizes.map((size) => `${size}: ${document.spans.get(size)?.length ?? 0}`).join(", ")}`);
@@ -669,6 +690,7 @@ const search = async (
 
     const base = {
         questionId: entry.item.id,
+        questionType: entry.item.questionType,
         answerable: entry.item.answerable,
         chunkSize: size,
         repeat,
@@ -845,6 +867,7 @@ const finish = async (context: Context, abortMessage: string | null): Promise<vo
 
     const sweepId = path.basename(folder);
     const sizes: Record<string, ReturnType<typeof summarizeSize>> = {};
+    const sweepCases = prepared.cases.map((entry) => ({ id: entry.item.id, questionType: entry.item.questionType }));
 
     for (const size of prepared.sizes) {
         const chunkCount = state.indexes.filter((index) => index.chunkSize === size && index.status === "ready").reduce((sum, index) => sum + index.chunkCount, 0);
@@ -852,7 +875,7 @@ const finish = async (context: Context, abortMessage: string | null): Promise<vo
             .filter((entry) => state.indexes.some((index) => index.chunkSize === size && index.document === entry.item.document && index.status === "failed"))
             .map((entry) => entry.item.id);
 
-        sizes[String(size)] = summarizeSize(state.lines.filter((line) => line.chunkSize === size), chunkCount, failedHere);
+        sizes[String(size)] = summarizeSize(state.lines.filter((line) => line.chunkSize === size), chunkCount, failedHere, sweepCases);
     }
 
     const summary: Summary = { sweepId, sizes, warnings, aborted: abortMessage };
@@ -899,7 +922,7 @@ const finish = async (context: Context, abortMessage: string | null): Promise<vo
         node: process.version,
         packageVersion,
         apiUrl: new URL(options.apiUrl).origin,
-        set: { name: options.setName, sha256: prepared.setSha256, cases: prepared.cases.length },
+        set: { name: options.setName, sha256: prepared.setSha256, cases: prepared.cases.length, questionTypes: countQuestionTypes(prepared.cases.map((entry) => entry.item)) },
         sizes: prepared.sizes,
         repeat: prepared.repeat,
         documents: state.documents,
