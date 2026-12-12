@@ -8,6 +8,9 @@ RAG Lab is a RAG API built by a team of Claude Code agents: two local models and
 
 The work goes in layers, in the order of [design section 13](design.md#13-build-order). Layer 1, Foundations, is built: the app, the health check, the migrations, the middlewares and the test setup. Layer 2, Accounts and authentication, is built on top of it (section 6): accounts created by an admin, login and logout, tokens that can be revoked, the low-privilege database role of the API and the limits of the account routes. Layer 3, Configuration as data, is built on top of that (section 7): the settings users may change and their caps, the default profile in the database, each user's profiles, and a resolver that gives one complete configuration with a hash. Layer 4, Documents and indexes, is built on top of that (section 11): users upload a document as text, and a background queue cuts it in chunks, embeds them with `qwen3-embedding:0.6b` and stores the vectors, one index per chunk size. Layer 5, the retrieval endpoint, is built on top of that (section 12): a user searches one of their documents for a question and gets the matching fragments, each search is stored as a run, and a harness measures retrieval through the API. There are no answers yet (layer 6).
 
+> [!NOTE]
+> **Decision (a public demo, layer 14):** a layer after hosting (layer 13) lets anyone ask questions about a few curated documents, in English and in Spanish, without creating an account (2026-12-11, the owner's decision). Nothing is built yet. Design section 13 lists what its planner settles with the owner: fixed documents indexed in advance, per-address caps and a global daily budget, a bot challenge, texts in the public domain in Uruguay and in the United States or published with permission, and what is stored of anonymous questions.
+
 ## 2. Stack
 
 | Part | Choice |

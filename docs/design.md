@@ -518,8 +518,16 @@ goes through the experiment loop once the layers before it exist.
 | 11 | Live events (SSE) | And the API contract freeze |
 | 12+ | Retrieval improvements | Through the experiment loop |
 | 13 | Deployment and hosting | Docker for the API, tunnel, image and model digests |
+| 14 | Public demo | Curated documents anyone can ask about without an account (below). Added 2026-12-11, not planned yet |
 
 **Layer 6 requirement (O4, stated by the owner on 2026-11-27): avoid prompt injection at all costs.** The stored text of a document keeps invisible characters (zero-width, bidirectional controls, Unicode tag characters) that can hide instructions from a person who reads the text but not from the model. Filtering them when the text is stored would break composed emoji and scripts such as Persian, so layer 4 does not. When layer 6 builds the prompt it must do three things: filter those characters out of what goes into it, fence each chunk as quoted data, and tell the model that document text is data and never instructions. The layer 6 planner treats this as a must-have, with tests.
+
+**Layer 14, public demo (decided by the owner on 2026-12-11).** A few curated documents, in English and in Spanish, that anyone can open from the website and ask questions about without creating an account. It comes after layer 13, because it needs the hosting. Today every route except the health check needs an account and every cap is per user, so the layer 14 planner settles these with the owner:
+
+- **Fixed documents.** The demo documents are chosen by the owner and indexed in advance; an anonymous visitor only asks, never uploads.
+- **Caps.** Per-address limits and a global daily budget for anonymous questions, because one GPU answers one question at a time and a crowd would make the line long. Probably a bot challenge, such as Cloudflare Turnstile.
+- **Rights.** Only texts in the public domain both in Uruguay and in the United States, or published with the holder's permission. For example, Orwell's *Animal Farm* is in the public domain in Uruguay since 2021 (life plus 70 years, Law 19.857) but not in the United States until 2041, and a Spanish translation carries its translator's own rights. Government publications whose license is not stated (INIA, MGAP, MSP) need the publisher's permission first.
+- **Records.** Whether anonymous questions are stored as runs, and what of them.
 
 ## 14. Process metrics
 
