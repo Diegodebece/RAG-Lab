@@ -51,3 +51,5 @@ Superseded rows are marked, never removed. Nothing is superseded yet.
 | 6 | 300 | 0.528 | 0.611 | 0.861 | 0.583 | 0.583 | 2,700 | 75.90 | 2026-12-12 | [E1 chunk sizes](2026-12-12-e1-chunk-sizes-vector.md) |
 
 Differences between neighboring ranks are mostly within noise (see the entry for paired intervals); es-single has 36 answerable cases, so a rank there moves with one or two questions.
+
+**Note (2026-12-12, appended by the orchestrator):** size 5000 at topK 3 hands the answer model about 8,100 to 10,600 tokens at p50 (upper bound), above `num_ctx` 8192 before any prompt, so its rows are not candidates for the default whatever their rank. See the analyst's reading at the end of the entry.
