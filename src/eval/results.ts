@@ -235,15 +235,19 @@ const showLatency = (latency: LatencySummary): string =>
 
 const showByK = (values: Record<string, number | null>): string => RECALL_KS.map((k) => `${k}: ${show(values[String(k)])}`).join("  ");
 
+// the end of the line of a size or a type that has questions that were not answered, so that a failed search does not read as an empty result
+const showFailed = (failed: string[]): string => (failed.length === 0 ? "" : `, failed: ${failed.length}`);
+
 // The lines a sweep prints: for each size its chunk count, the questions, the recall, the rank, the default configuration, the latency
 // (p50/p95), the tokens and the top-1 scores, then, for a set with question types, a line for each type present (hit@k, or for the
-// unanswerable ones the default searches that found nothing and the top-1 score), and then every warning. Numbers and ids only.
+// unanswerable ones the default searches that found nothing and the top-1 score), and then every warning. Numbers and ids only. The
+// line with the question counts of a size, and the line of a type, end with ", failed: <n>" when some of their questions failed.
 export const formatSummary = (summary: Summary): string[] => {
     const lines: string[] = [`Sweep ${summary.sweepId}`];
 
     for (const [size, entry] of Object.entries(summary.sizes)) {
         lines.push(
-            `Chunk size ${size}: ${entry.chunkCount} chunks; ${entry.questions} questions, ${entry.answerable} answerable, evidence found for ${entry.evidenceFound}, not found for ${entry.unmatched.length}`,
+            `Chunk size ${size}: ${entry.chunkCount} chunks; ${entry.questions} questions, ${entry.answerable} answerable, evidence found for ${entry.evidenceFound}, not found for ${entry.unmatched.length}${showFailed(entry.failed)}`,
             `  hit@k    ${showByK(entry.hitAtK)}`,
             `  full@k   ${showByK(entry.fullAtK)}`,
             ...CONTEXT_WINDOWS.map((window) => `  context@k, window ${window}   ${showByK(entry.contextAtK[String(window)])}`),
@@ -266,9 +270,9 @@ export const formatSummary = (summary: Summary): string[] => {
                 }
 
                 lines.push(
-                    type === "unanswerable"
+                    (type === "unanswerable"
                         ? `    ${type}: ${group.questions} questions, searches that found nothing at the default configuration: ${group.reference.noMatch}, top-1 score (p50/p95): ${showPercentiles(group.topScore.unanswerable)}`
-                        : `    ${type}: ${group.questions} questions, hit@k ${showByK(group.hitAtK)}`
+                        : `    ${type}: ${group.questions} questions, hit@k ${showByK(group.hitAtK)}`) + showFailed(group.failed)
                 );
             }
         }

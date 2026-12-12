@@ -37,6 +37,9 @@ export interface LoadedEvaluationSet {
     cases: EvaluationCase[];
 }
 
+// C0 (U+0000 to U+001F), DEL (U+007F) and C1 (U+0080 to U+009F): what can move a cursor, start a terminal sequence or break a line
+const CONTROL_CHARACTER = /[\u0000-\u001F\u007F-\u009F]/;
+
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 
 const isText = (value: unknown): value is string => typeof value === "string" && value.trim() !== "";
@@ -85,7 +88,8 @@ export const countQuestionTypes = (cases: EvaluationCase[]): Partial<Record<Ques
 
 // Reads the set at `filePath`. Rejects, with every problem listed and each case named by its id (or by its position when it has none),
 // for a file that is not JSON, one without a list of cases, a case without an id, an indexPath or a question, an answerable case
-// without a quote, an indexPath that does not give a safe document name, an id that two cases share, a questionType that is not one of
+// without a quote, an indexPath that does not give a safe document name, an id with a control character (the case is named by its
+// position, never by the id), an id that two cases share, a questionType that is not one of
 // the five (the value is never repeated), a set that gives a type to some of its cases only, a type unanswerable that does not match
 // unanswerable: true, and a two-passage or cross-reference case with fewer than two passages.
 export const loadEvaluationSet = async (filePath: string): Promise<LoadedEvaluationSet> => {
@@ -122,6 +126,12 @@ export const loadEvaluationSet = async (filePath: string): Promise<LoadedEvaluat
         }
 
         const id = raw.id;
+
+        // checked before the duplicates, and the id is never repeated: it would reach the terminal and the logs
+        if (CONTROL_CHARACTER.test(id)) {
+            problems.push(`case ${position + 1} has an id with a control character`);
+            continue;
+        }
 
         if (seen.has(id)) {
             problems.push(`id ${id} is used by more than one case`);
