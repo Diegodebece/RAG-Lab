@@ -308,9 +308,6 @@ describe("summarizeSize: by question type", () => {
             assert.equal(counted("hitAtK"), Math.round((size.hitAtK[k] ?? 0) * size.evidenceFound), `hit@${k}`);
             assert.equal(counted("fullAtK"), Math.round((size.fullAtK[k] ?? 0) * size.evidenceFound), `full@${k}`);
         }
-
-        assert.deepEqual(groups.flatMap((entry) => entry.unmatched), size.unmatched);
-        assert.deepEqual(groups.flatMap((entry) => entry.failed), size.failed);
     });
 });
 
@@ -355,6 +352,17 @@ describe("summarizeSize: the cases that did not give a number", () => {
         assert.equal(crossReference.evidenceFound, 0);
         assert.deepEqual(crossReference.hitAtK, ks([null, null, null, null, null, null]));
         assert.deepEqual(crossReference.rank, { mean: null, median: null, notInTop30: 0 });
+    });
+
+    it("partitions the unmatched and the failed cases: the lists of the types, put together and sorted, are the overall lists sorted", () => {
+        const result = size();
+        const groups = Object.values(byTypeOf(result)).map((entry) => entry as ReturnType<typeof group>);
+
+        // the scenario has one of each, so that the check is not an empty list against an empty list
+        assert.deepEqual(result.unmatched, ["a2"]);
+        assert.deepEqual([...result.failed].sort(), ["f1", "g1"]);
+        assert.deepEqual(groups.flatMap((entry) => entry.unmatched).sort(), [...result.unmatched].sort());
+        assert.deepEqual(groups.flatMap((entry) => entry.failed).sort(), [...result.failed].sort());
     });
 
     it("lists the failed cases of every type in the overall failed, and keeps the types in the fixed order", () => {
@@ -407,7 +415,7 @@ describe("formatSummary: by question type", () => {
         assert.deepEqual(lines.slice(lines.indexOf(HEADER)), [
             HEADER,
             LINES.direct,
-            "    two-passage: 1 questions, hit@k 1: n/a  3: n/a  5: n/a  10: n/a  20: n/a  30: n/a",
+            "    two-passage: 1 questions, hit@k 1: n/a  3: n/a  5: n/a  10: n/a  20: n/a  30: n/a, failed: 1",
             "    unanswerable: 2 questions, searches that found nothing at the default configuration: 1, top-1 score (p50/p95): n/a",
             "Warnings: none"
         ]);
@@ -418,5 +426,75 @@ describe("formatSummary: by question type", () => {
 
         assert.ok(!lines.some((line) => line.includes("by question type")), lines.join("\n"));
         assert.ok(!lines.some((line) => /^ {4}(direct|paraphrase|two-passage|cross-reference|unanswerable):/.test(line)), lines.join("\n"));
+    });
+});
+
+// A failed search must not read as an empty result: when a size or a type has failed cases, its printed line ends with ", failed: <n>".
+describe("formatSummary: the failed cases", () => {
+    const NO_K = "1: n/a  3: n/a  5: n/a  10: n/a  20: n/a  30: n/a";
+    const ALL_K = "1: 1.00  3: 1.00  5: 1.00  10: 1.00  20: 1.00  30: 1.00";
+
+    // the default search of u3 failed: its wide search answered, with a top-1 score of 0.1
+    const U3: Spec = { ...U2, id: "u3", reference: "failed" };
+    // f1 had both searches fail; g1 has no line at all, its index failed (it is in failedAtThisSize)
+    const F1: Spec = { ...T1, id: "f1", wide: "failed", reference: "failed" };
+    const G1: Spec = { ...X1, id: "g1", wide: "absent", reference: "absent" };
+
+    const printed = (specs: Spec[], failedAtThisSize: string[]): string[] => {
+        const size = summarizeSize(linesOf(specs, true), CHUNK_COUNT, failedAtThisSize, sweepOf(specs, true));
+
+        return formatSummary({ sweepId: "20261127T100000Z-invented", sizes: { 300: size }, warnings: [], aborted: null });
+    };
+
+    const sizeLine = (lines: string[]): string => {
+        const found = lines.find((line) => line.startsWith("Chunk size 300:"));
+
+        assert.ok(found !== undefined, lines.join("\n"));
+
+        return found;
+    };
+
+    it("ends the line of the size with ', failed: <n>' when the size has failed cases, those with a failed search and those whose index failed", () => {
+        const lines = printed([D1, F1, G1], ["g1"]);
+
+        assert.equal(sizeLine(lines), "Chunk size 300: 40 chunks; 2 questions, 2 answerable, evidence found for 1, not found for 0, failed: 2");
+    });
+
+    it("leaves the line of the size as it was when nothing failed", () => {
+        const lines = printed(SCENARIO, []);
+
+        assert.equal(sizeLine(lines), "Chunk size 300: 40 chunks; 7 questions, 5 answerable, evidence found for 5, not found for 0");
+    });
+
+    it("ends the line of a type with ', failed: <n>' for the type that has failed cases, and only for it", () => {
+        const lines = printed([D1, F1, G1], ["g1"]);
+
+        assert.ok(lines.includes(`    two-passage: 1 questions, hit@k ${NO_K}, failed: 1`), lines.join("\n"));
+        assert.ok(lines.includes(`    direct: 1 questions, hit@k ${ALL_K}`), lines.join("\n"));
+    });
+
+    it("shows a type whose index failed as '0 questions' with ', failed: <n>', so that it does not read as an empty type", () => {
+        const lines = printed([D1, F1, G1], ["g1"]);
+
+        assert.ok(lines.includes(`    cross-reference: 0 questions, hit@k ${NO_K}, failed: 1`), lines.join("\n"));
+    });
+
+    it("ends the line of unanswerable with ', failed: <n>' when the default search of one of its cases failed, after the top-1 score", () => {
+        const lines = printed([D1, U1, U3], []);
+
+        assert.ok(
+            lines.includes("    unanswerable: 2 questions, searches that found nothing at the default configuration: 0, top-1 score (p50/p95): 0.1/0.4, failed: 1"),
+            lines.join("\n")
+        );
+        assert.equal(sizeLine(lines), "Chunk size 300: 40 chunks; 3 questions, 1 answerable, evidence found for 1, not found for 0, failed: 1");
+    });
+
+    it("prints no ', failed' on any line of a sweep where nothing failed, typed or not", () => {
+        for (const typed of [true, false]) {
+            const size = summarizeSize(linesOf(SCENARIO, typed), CHUNK_COUNT, [], sweepOf(SCENARIO, typed));
+            const lines = formatSummary({ sweepId: "20261127T100000Z-invented", sizes: { 300: size }, warnings: [], aborted: null });
+
+            assert.ok(!lines.some((line) => line.includes(", failed")), lines.join("\n"));
+        }
     });
 });

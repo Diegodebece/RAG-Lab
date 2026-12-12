@@ -397,3 +397,70 @@ describe("loadEvaluationSet: question types", () => {
         assert.ok(!message.includes("INVENTED-ONLY-PASSAGE"), "no passage in the message");
     });
 });
+
+// An id is printed in the reports and the logs, so it cannot hold a control character (an escape sequence, a line break): the loader
+// refuses it and names the case by its position, never by the id. The characters are built from their code points, so that this file
+// holds none of them.
+describe("loadEvaluationSet: ids with a control character", () => {
+    const at = (...codePoints: number[]): string => String.fromCodePoint(...codePoints);
+    const REFUSED = (position: number) => `case ${position} has an id with a control character`;
+
+    const BAD_CHARACTERS: [string, number][] = [
+        ["U+000A, a line feed", 0x0a],
+        ["U+001B, an escape that starts a terminal sequence", 0x1b],
+        ["U+0009, a tab", 0x09],
+        ["U+0000, a null", 0x00],
+        ["U+007F, a delete", 0x7f],
+        ["U+0085, a next line of the C1 block", 0x85],
+        ["U+009B, a control sequence introducer of the C1 block", 0x9b]
+    ];
+
+    for (const [name, codePoint] of BAD_CHARACTERS) {
+        it(`refuses an id with ${name}, naming the case by its position and not echoing the id`, async () => {
+            const character = at(codePoint);
+            const badId = `a${character}[2Jb`;
+
+            const message = await messageOf(await writeSet({ cases: [answerable("q-fine"), answerable(badId)] }));
+
+            assert.ok(message.includes(REFUSED(2)), message);
+            assert.ok(!message.includes(badId), "the id is not in the message");
+            assert.ok(!message.includes("[2J"), "no piece of the id is in the message");
+            assert.ok(!message.includes(character), "the control character is not in the message");
+            assert.ok(!message.includes("q-fine"), "the sound case is not named");
+        });
+    }
+
+    it("counts the position from 1 in the file, whatever the cases before it", async () => {
+        const message = await messageOf(await writeSet({ cases: [answerable(`a${at(0x0a)}b`), answerable("q-2"), answerable("q-3"), answerable(`c${at(0x1b)}d`)] }));
+
+        assert.ok(message.includes(REFUSED(1)), message);
+        assert.ok(message.includes(REFUSED(4)), message);
+        assert.ok(!message.includes(REFUSED(2)) && !message.includes(REFUSED(3)), message);
+    });
+
+    it("does not call a repeated unsafe id a duplicate, which would print it", async () => {
+        const badId = `a${at(0x1b)}[2Jb`;
+
+        const message = await messageOf(await writeSet({ cases: [answerable(badId), answerable(badId)] }));
+
+        assert.ok(message.includes(REFUSED(1)) && message.includes(REFUSED(2)), message);
+        assert.ok(!message.includes("more than one case"), message);
+        assert.ok(!message.includes(badId), "the id is not in the message");
+    });
+
+    it("lists the case with the unsafe id together with the other problems of the set", async () => {
+        const message = await messageOf(await writeSet({ cases: [answerable(`a${at(0x0a)}b`), answerable("q-noquestion", { question: "" }), answerable("q-ok")] }));
+
+        assert.ok(message.includes(REFUSED(1)), message);
+        assert.ok(message.includes("q-noquestion"), message);
+        assert.ok(!message.includes("q-ok"), message);
+    });
+
+    it("still loads ordinary ids: slugs, with dots, underscores, digits, capitals and an inner space", async () => {
+        const ids = ["q-1", "doc.v2_final", "Q_007", "q 1"];
+
+        const { cases } = await loadEvaluationSet(await writeSet({ cases: ids.map((id) => answerable(id)) }));
+
+        assert.deepEqual(cases.map((item) => item.id), ids);
+    });
+});
