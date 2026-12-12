@@ -36,6 +36,8 @@ export interface InventedCase {
     answerable: boolean;
     // the passages of the evidence: the quote, then the additional ones
     passages: string[];
+    // written in the case of the file when it is not undefined; unknown, so a test can write a value the harness must refuse
+    questionType?: unknown;
 }
 
 // 'q-alpha' has one passage, 'q-bravo' has two (one in the bravo section and one in the charlie section), 'q-none' has none
@@ -45,21 +47,31 @@ export const CASES: InventedCase[] = [
     { id: "q-none", indexPath: `data/eval-1000/${DOCUMENT_NAME}.json`, question: "Who painted the moon last winter?", answerable: false, passages: [] }
 ];
 
+// the same cases with a type each: 'q-alpha' is direct, 'q-bravo' is two-passage (it has its two passages), 'q-none' is unanswerable
+export const TYPED_CASES: InventedCase[] = [
+    { ...CASES[0], questionType: "direct" },
+    { ...CASES[1], questionType: "two-passage" },
+    { ...CASES[2], questionType: "unanswerable" }
+];
+
 // the set as it is written in the file: the shape of the real ones, with the fields the harness does not use
 export const setFileOf = (cases: InventedCase[]): object => ({
     version: 1,
     description: "An invented set for the tests.",
-    cases: cases.map((item) => (item.answerable
-        ? {
-            id: item.id,
-            indexPath: item.indexPath,
-            question: item.question,
-            expectedAnswer: "An invented answer.",
-            mustInclude: [["invented"]],
-            mustNotInclude: [],
-            evidence: { quote: item.passages[0], section: "1", page: 1, ...(item.passages.length > 1 ? { additional: item.passages.slice(1).map((quote) => ({ quote, page: 2 })) } : {}) }
-        }
-        : { id: item.id, indexPath: item.indexPath, question: item.question, mustInclude: [], mustNotInclude: ["x"], unanswerable: true }))
+    cases: cases.map((item) => ({
+        ...(item.answerable
+            ? {
+                id: item.id,
+                indexPath: item.indexPath,
+                question: item.question,
+                expectedAnswer: "An invented answer.",
+                mustInclude: [["invented"]],
+                mustNotInclude: [],
+                evidence: { quote: item.passages[0], section: "1", page: 1, ...(item.passages.length > 1 ? { additional: item.passages.slice(1).map((quote) => ({ quote, page: 2 })) } : {}) }
+            }
+            : { id: item.id, indexPath: item.indexPath, question: item.question, mustInclude: [], mustNotInclude: ["x"], unanswerable: true }),
+        ...(item.questionType !== undefined ? { questionType: item.questionType } : {})
+    }))
 });
 
 // writes <data>/eval/sets/<setName>.json and <data>/eval/documents/<name>.txt for each document

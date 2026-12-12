@@ -6,7 +6,7 @@ import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { modelList, startFakeOllama } from "../doubles/fakeOllama.js";
-import { CASES, DOCUMENT_NAME, DOCUMENT_TEXT, INSTALLED_MODELS, keywordEmbeddings, keywordVector, sentence, startRecordingServer, writeDataFolder } from "./harnessFixtures.js";
+import { CASES, DOCUMENT_NAME, DOCUMENT_TEXT, INSTALLED_MODELS, TYPED_CASES, keywordEmbeddings, keywordVector, sentence, startRecordingServer, writeDataFolder } from "./harnessFixtures.js";
 import type { InventedCase, RecordingServer } from "./harnessFixtures.js";
 
 // The retrieval harness (layer 5): it runs the evaluation questions of a set through the API as an account of its own, builds one
@@ -31,6 +31,19 @@ import type { InventedCase, RecordingServer } from "./harnessFixtures.js";
 //     summary.json has sizes[<chunkSize>] with chunkCount, unmatched (ids), and hitAtK and fullAtK, each an object with the keys "1", "3",
 //     "5", "10", "20" and "30" whose values are fractions of the answerable questions whose evidence was found (0 to 1)
 //     No line of any file has a question, a passage or any text of a document.
+//   Question types (the optional field questionType of a case: direct, paraphrase, two-passage, cross-reference, unanswerable):
+//     every line of runs.jsonl has questionType: the type of its case, or null for a set without types
+//     summary.json: each sizes[<chunkSize>] keeps its keys and gains byType last: null for a set without types, else one group for each
+//       type that has a case in the sweep, in that fixed order, with the metrics of its own lines (hitAtK, fullAtK, ... as in the entry)
+//     manifest.json: set = { name, sha256, cases, questionTypes }, questionTypes the count of the cases of the sweep (after
+//       questionIds) for each type, in the fixed order, or null for a set without types
+//     printed: for a set with types, after the overall lines of each size, "  by question type:" and a line for each type present
+//       ("    <type>: <n> questions, hit@k <1: 0.50  3: ...>"; for unanswerable "    unanswerable: <n> questions, searches that
+//       found nothing at the default configuration: <n>, top-1 score (p50/p95): <p50/p95>"); nothing for a set without types
+//     --check prints, after its "Check:" line, "Question type <type>: N cases, A answerable, evidence not found for U" for each type
+//       present, in the fixed order, or "Question types: none in this set"
+//     a set with a questionType that is not one of the five, or with a type on some cases and not on others (checked over the whole
+//       set, whatever questionIds says), is refused before any request, exit code 1, naming the cases and never the value
 // Never reads RAG_LAB_DATA_DIR or any other private folder: the data folder is made here, with invented texts.
 
 process.env.SECRET_KEY = "test-secret-only-for-these-tests-0123456789";
@@ -113,6 +126,8 @@ interface RunLine {
     chunkSize: number;
     runId: string;
     kind: "wide" | "reference";
+    status: string;
+    questionType: string | null;
     matches: { chunkIndex: number; score: number }[];
     rank: number | null;
     warmup: boolean;
@@ -202,6 +217,65 @@ describe("--check", () => {
 
         assert.deepEqual(outcome.unmatched, ["q-half"]);
     });
+
+    it("prints, after the Check line, a line for each question type present, in the fixed order, and sends no request", { timeout: 30_000 }, async () => {
+        const lines: string[] = [];
+
+        const outcome = await runRetrievalSweep(sweepOptions(await newDataFolder(TYPED_CASES), lines, { check: true }));
+
+        const expected = [
+            "Question type direct: 1 cases, 1 answerable, evidence not found for 0",
+            "Question type two-passage: 1 cases, 1 answerable, evidence not found for 0",
+            "Question type unanswerable: 1 cases, 0 answerable, evidence not found for 0"
+        ];
+        const first = lines.indexOf(expected[0]);
+        const check = lines.findIndex((line) => line.startsWith("Check:"));
+
+        assert.equal(outcome.exitCode, 0);
+        assert.ok(check >= 0 && first > check, `after the Check line: ${lines.join("\n")}`);
+        assert.deepEqual(lines.slice(first, first + 3), expected, "one line for each type present, in the fixed order, one after the other");
+        assert.ok(!lines.some((line) => line.includes("Question types: none")), "a set with types does not say it has none");
+        assert.deepEqual(server.requests, [], "no request reached the API");
+        assert.deepEqual(fake.requests, [], "nor the model server");
+    });
+
+    it("counts, for each type, the answerable cases whose evidence is not found in their document", { timeout: 30_000 }, async () => {
+        const broken: InventedCase = { ...TYPED_CASES[0], id: "q-broken", passages: [sentence("alpha", 3).toUpperCase()] };
+        const lines: string[] = [];
+
+        const outcome = await runRetrievalSweep(sweepOptions(await newDataFolder([TYPED_CASES[0], broken, TYPED_CASES[2]]), lines, { check: true }));
+
+        assert.deepEqual(outcome.unmatched, ["q-broken"]);
+        assert.ok(lines.includes("Question type direct: 2 cases, 2 answerable, evidence not found for 1"), lines.join("\n"));
+        assert.ok(lines.includes("Question type unanswerable: 1 cases, 0 answerable, evidence not found for 0"), lines.join("\n"));
+        assert.ok(!lines.some((line) => line.startsWith("Question type two-passage")), "a type that has no case is not printed");
+    });
+
+    it("says a set without types has none", { timeout: 30_000 }, async () => {
+        const lines: string[] = [];
+
+        const outcome = await runRetrievalSweep(sweepOptions(await newDataFolder(), lines, { check: true }));
+
+        assert.equal(outcome.exitCode, 0);
+        assert.ok(lines.includes("Question types: none in this set"), lines.join("\n"));
+        assert.ok(!lines.some((line) => line.startsWith("Question type ")), "no line for a type");
+        assert.deepEqual(server.requests, []);
+    });
+
+    it("refuses a set with a type that is not one of the five before any request, naming the case and never the value", { timeout: 30_000 }, async () => {
+        const wrong: InventedCase = { ...TYPED_CASES[1], questionType: "INVENTED-TYPE-ZZ" };
+        const lines: string[] = [];
+
+        const outcome = await runRetrievalSweep(sweepOptions(await newDataFolder([TYPED_CASES[0], wrong, TYPED_CASES[2]]), lines, { check: true }));
+
+        assert.equal(outcome.exitCode, 1);
+        assert.ok(outcome.message?.includes("q-bravo"), String(outcome.message));
+        assert.ok(!outcome.message?.includes("INVENTED-TYPE-ZZ"), "the value is not repeated");
+        assert.ok(!outcome.message?.includes("q-alpha"), "the sound cases are not named");
+        assert.ok(!lines.some((line) => line.includes("INVENTED-TYPE-ZZ")), "nor printed");
+        assert.deepEqual(server.requests, [], "no request reached the API");
+        assert.deepEqual(fake.requests, [], "nor the model server");
+    });
 });
 
 describe("what the harness refuses before it spends anything", () => {
@@ -270,6 +344,31 @@ describe("what the harness refuses before it spends anything", () => {
         assert.match(String(outcome.message), /content ?hash/i);
         assert.equal(server.requests.filter((request) => request.url.endsWith("/search")).length, 0, "the offsets of the evidence would have been wrong, so nothing was searched");
         assert.equal(await countRows("runs"), 0);
+    });
+
+    it("refuses a set with a type that is not one of the five, in a sweep as in a check, before any request, naming the case and never the value", { timeout: 30_000 }, async () => {
+        const wrong: InventedCase = { ...TYPED_CASES[1], questionType: "INVENTED-TYPE-ZZ" };
+        const lines: string[] = [];
+
+        const outcome = await runRetrievalSweep(sweepOptions(await newDataFolder([TYPED_CASES[0], wrong, TYPED_CASES[2]]), lines));
+
+        assert.equal(outcome.exitCode, 1);
+        assert.equal(outcome.folder, null);
+        assert.ok(outcome.message?.includes("q-bravo"), String(outcome.message));
+        assert.ok(!outcome.message?.includes("INVENTED-TYPE-ZZ"), "the value is not repeated");
+        assert.deepEqual(server.requests, [], "no request, not even a login");
+    });
+
+    it("refuses a set where only some cases have a type, naming the ones without, even when the questions asked for are all typed", { timeout: 30_000 }, async () => {
+        const lines: string[] = [];
+        const mixed = [TYPED_CASES[0], CASES[1], TYPED_CASES[2]];
+
+        const outcome = await runRetrievalSweep(sweepOptions(await newDataFolder(mixed), lines, { questionIds: ["q-alpha", "q-none"] }));
+
+        assert.equal(outcome.exitCode, 1);
+        assert.equal(outcome.folder, null);
+        assert.ok(outcome.message?.includes("questionType is given to 2 of 3 cases; these have none: q-bravo"), String(outcome.message));
+        assert.deepEqual(server.requests, [], "no request, not even a login");
     });
 });
 
@@ -456,6 +555,30 @@ describe("a sweep at chunk sizes 300 and 500", () => {
         assert.ok(!manifestText.includes(PASSWORD), "no credentials");
     });
 
+    it("for a set without types: questionType null on every line, byType null at every size, set.questionTypes null, and no per-type block printed", { timeout: 120_000 }, async () => {
+        assert.ok(runLines.length > 0);
+
+        for (const line of runLines) {
+            assert.ok(Object.hasOwn(line, "questionType"), `${line.questionId} has the field`);
+            assert.equal(line.questionType, null, line.questionId);
+        }
+
+        const sizes = summary.sizes as Record<string, Record<string, unknown>>;
+
+        for (const size of SIZES) {
+            assert.ok(Object.hasOwn(sizes[String(size)], "byType"), `size ${size} has the field`);
+            assert.equal(sizes[String(size)].byType, null, `size ${size}`);
+            assert.equal(Object.keys(sizes[String(size)]).at(-1), "byType", "last");
+        }
+
+        const set = (JSON.parse(manifestText) as { set: Record<string, unknown> }).set;
+
+        assert.deepEqual(Object.keys(set), ["name", "sha256", "cases", "questionTypes"]);
+        assert.equal(set.questionTypes, null);
+        assert.equal(set.cases, CASES.length);
+        assert.ok(!lines.some((line) => line.includes("by question type")), lines.join("\n"));
+    });
+
     it("reuses the document of the first sweep in a second one: no upload, no 409, and a folder of its own", { timeout: 120_000 }, async () => {
         const before = server.requests.length;
         const secondLines: string[] = [];
@@ -494,5 +617,156 @@ describe("a sweep of some of the questions", () => {
         assert.deepEqual([...new Set(runLines.map((line) => line.questionId))], ["q-alpha"]);
         assert.equal(runLines.length, 1 * 1 * 2 * 2, "one question, one size, a wide and a reference run, twice");
         assert.equal(await countRows("runs"), 4);
+    });
+
+    it("counts the types of the questions asked for only, and leaves out of byType a type that has none of them", { timeout: 120_000 }, async () => {
+        const lines: string[] = [];
+        const dataDirectory = await newDataFolder(TYPED_CASES);
+
+        const outcome = await runRetrievalSweep(sweepOptions(dataDirectory, lines, { sizes: [300], questionIds: ["q-alpha", "q-none"] }));
+
+        assert.equal(outcome.exitCode, 0, JSON.stringify(outcome));
+        const manifest = await readJson(path.join(String(outcome.folder), "manifest.json"));
+        const summary = await readJson(path.join(String(outcome.folder), "summary.json"));
+        const entry = (summary.sizes as Record<string, { byType: Record<string, unknown> }>)["300"];
+
+        assert.deepEqual(manifest.set, { name: SET, sha256: createHash("sha256").update(await readFile(path.join(dataDirectory, "eval", "sets", `${SET}.json`))).digest("hex"), cases: 2, questionTypes: { direct: 1, unanswerable: 1 } });
+        assert.deepEqual(Object.keys(entry.byType), ["direct", "unanswerable"]);
+        assert.ok(!lines.some((line) => line.startsWith("    two-passage:")), "no line for a type that is not in the sweep");
+    });
+});
+
+describe("a sweep of a set with question types, at chunk size 300", () => {
+    let dataDirectory = "";
+    let outcome: Awaited<ReturnType<typeof runRetrievalSweep>>;
+    const lines: string[] = [];
+    let runLines: RunLine[] = [];
+    let summary: Record<string, unknown> = {};
+    let manifest: Record<string, unknown> = {};
+    let allText = "";
+
+    before(async () => {
+        await resetWorld();
+        dataDirectory = await newDataFolder(TYPED_CASES);
+        outcome = await runRetrievalSweep(sweepOptions(dataDirectory, lines, { sizes: [300] }));
+        assert.ok(outcome.folder, `the sweep did not write a folder: ${JSON.stringify(outcome)}`);
+        runLines = await readLines(outcome.folder);
+        summary = await readJson(path.join(outcome.folder, "summary.json"));
+        manifest = await readJson(path.join(outcome.folder, "manifest.json"));
+        allText = (await Promise.all(["manifest.json", "runs.jsonl", "summary.json"].map((name) => readFile(path.join(String(outcome.folder), name), "utf8")))).join("\n");
+    }, { timeout: 120_000 });
+
+    const sizeEntry = (): Record<string, unknown> => (summary.sizes as Record<string, Record<string, unknown>>)["300"];
+    const groups = (): Record<string, Record<string, unknown>> => sizeEntry().byType as Record<string, Record<string, unknown>>;
+    const nulls = Object.fromEntries(KS.map((k) => [String(k), null]));
+
+    // the fraction of the one answerable case of a type that the sweep should find at each k, worked out here on its own
+    const expectedFractions = async (item: InventedCase) => {
+        const expected = await expectationFor(item, 300);
+
+        return {
+            hit: Object.fromEntries(KS.map((k) => [String(k), expected.rank !== null && expected.rank <= k ? 1 : 0])),
+            full: Object.fromEntries(KS.map((k) => [String(k), expected.passageChunks.every((chunks) => chunks.every((index) => expected.order.slice(0, k).includes(index))) ? 1 : 0])),
+            rank: expected.rank
+        };
+    };
+
+    it("ends with exit code 0", { timeout: 120_000 }, () => {
+        assert.equal(outcome.exitCode, 0, JSON.stringify(outcome));
+    });
+
+    it("records on every line of runs.jsonl the type of its case", { timeout: 120_000 }, () => {
+        const typeOf = new Map(TYPED_CASES.map((item) => [item.id, item.questionType]));
+
+        assert.equal(runLines.length, TYPED_CASES.length * 2);
+
+        for (const line of runLines) {
+            assert.equal(line.questionType, typeOf.get(line.questionId), `${line.questionId} (${line.kind})`);
+        }
+    });
+
+    it("gives summary.json one group for each type, in the fixed order, after the keys of the size, with hit@k and full@k as the test works out for itself", { timeout: 120_000 }, async () => {
+        assert.equal(Object.keys(sizeEntry()).at(-1), "byType", "byType is the last key of the size");
+        assert.deepEqual(Object.keys(groups()), ["direct", "two-passage", "unanswerable"]);
+
+        for (const [type, item] of [["direct", TYPED_CASES[0]], ["two-passage", TYPED_CASES[1]]] as const) {
+            const expected = await expectedFractions(item);
+            const entry = groups()[type];
+
+            assert.deepEqual([entry.questions, entry.answerable, entry.evidenceFound, entry.unmatched, entry.failed], [1, 1, 1, [], []], type);
+            assert.deepEqual(entry.hitAtK, expected.hit, `${type}: hit@k`);
+            assert.deepEqual(entry.fullAtK, expected.full, `${type}: full@k`);
+            assert.deepEqual(entry.rank, { mean: expected.rank, median: expected.rank, notInTop30: expected.rank === null ? 1 : 0 }, `${type}: rank`);
+            assert.ok(!Object.hasOwn(entry, "latency") && !Object.hasOwn(entry, "tokens") && !Object.hasOwn(entry, "chunkCount"), `${type}: no latency, tokens or chunk count in a group`);
+        }
+    });
+
+    it("gives the unanswerable group null recall and rank, its default-configuration searches that found nothing and its one top-1 score", { timeout: 120_000 }, () => {
+        const entry = groups().unanswerable;
+        const wide = runLines.find((line) => line.questionId === "q-none" && line.kind === "wide");
+        const reference = runLines.find((line) => line.questionId === "q-none" && line.kind === "reference");
+
+        assert.ok(wide && reference);
+        assert.ok(wide.matches.length > 0, "the wide run of the unanswerable question has matches, so there is a top-1 score");
+
+        const top = Math.max(...wide.matches.map((match) => match.score));
+
+        assert.deepEqual([entry.questions, entry.answerable, entry.evidenceFound, entry.unmatched, entry.failed], [1, 0, 0, [], []]);
+        assert.deepEqual(entry.hitAtK, nulls);
+        assert.deepEqual(entry.fullAtK, nulls);
+        assert.deepEqual(entry.contextAtK, { 1: nulls, 2: nulls });
+        assert.deepEqual(entry.rank, { mean: null, median: null, notInTop30: 0 });
+        assert.deepEqual(entry.reference, { contextRecall: null, noMatch: reference.status === "no_match" ? 1 : 0 });
+        assert.deepEqual(entry.topScore, { answerable: null, unanswerable: { n: 1, p50: top, p95: top } });
+    });
+
+    it("records in manifest.json the number of cases of each type, in the fixed order, in set.questionTypes", { timeout: 120_000 }, () => {
+        const set = manifest.set as Record<string, unknown>;
+
+        assert.deepEqual(Object.keys(set), ["name", "sha256", "cases", "questionTypes"]);
+        assert.equal(set.cases, 3);
+        assert.deepEqual(set.questionTypes, { direct: 1, "two-passage": 1, unanswerable: 1 });
+        assert.deepEqual(Object.keys(set.questionTypes as object), ["direct", "two-passage", "unanswerable"]);
+    });
+
+    it("prints, after the overall lines, the header and one line for each type present, in the fixed order", { timeout: 120_000 }, async () => {
+        const rendering = (values: Record<string, number>): string => KS.map((k) => `${k}: ${values[String(k)].toFixed(2)}`).join("  ");
+        const direct = await expectedFractions(TYPED_CASES[0]);
+        const twoPassage = await expectedFractions(TYPED_CASES[1]);
+        const wide = runLines.find((line) => line.questionId === "q-none" && line.kind === "wide");
+        const noMatch = runLines.filter((line) => line.questionId === "q-none" && line.kind === "reference" && line.status === "no_match").length;
+        const top = Math.max(...(wide?.matches ?? []).map((match) => match.score)).toFixed(1);
+
+        const header = lines.indexOf("  by question type:");
+
+        assert.notEqual(header, -1, lines.join("\n"));
+        assert.ok(lines.findIndex((line) => line.startsWith("  top-1 score")) < header, "after the overall lines");
+        assert.deepEqual(lines.slice(header + 1, header + 4), [
+            `    direct: 1 questions, hit@k ${rendering(direct.hit)}`,
+            `    two-passage: 1 questions, hit@k ${rendering(twoPassage.hit)}`,
+            `    unanswerable: 1 questions, searches that found nothing at the default configuration: ${noMatch}, top-1 score (p50/p95): ${top}/${top}`
+        ]);
+        assert.ok(!lines.some((line) => line.startsWith("    paraphrase:") || line.startsWith("    cross-reference:")), "no line for a type that is not in the set");
+    });
+
+    it("writes no question, passage or text of the document, and no password or token, in any file or printed line of the typed sweep", { timeout: 120_000 }, () => {
+        const secrets = [
+            PASSWORD,
+            ...server.tokens,
+            ...TYPED_CASES.map((item) => item.question),
+            ...TYPED_CASES.flatMap((item) => item.passages),
+            sentence("alpha", 0),
+            sentence("delta", 8),
+            DOCUMENT_TEXT.slice(0, 60),
+            "copper lantern",
+            "Who painted the moon"
+        ];
+        const everything = [allText, ...lines].join("\n");
+
+        assert.ok(server.tokens.size >= 1, "the test saw the harness's token");
+
+        for (const secret of secrets) {
+            assert.ok(!everything.includes(secret), `a file or a line holds "${secret.slice(0, 40)}"`);
+        }
     });
 });
