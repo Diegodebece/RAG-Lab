@@ -950,3 +950,14 @@ The search, the caps, the timeouts and the turn have their own route tests with 
 > **Decision (question types, audit: control characters in ids):** the loader refuses a case id with a control character (C0, DEL or C1: U+0000 to U+001F and U+007F to U+009F), naming the case by its 1-based position and never echoing the id (2026-12-11, from the audit's finding F3, confirmed by the finding-verifier). The orchestrator chose the character class without asking the owner; the owner can reverse it. An id reaches the terminal and the logs, where such a character could move the cursor or start a terminal sequence.
 
 The output comments of the harness (`results.ts`, `retrievalHarness.ts`) say that the results hold the documents' file names as well as ids and numbers, and that they go only to the private data folder and the operator's terminal. `timings.waitMs` is the wait for the model's turn only; the wait for the day's count is not part of it.
+
+## 13. Experiments (E1)
+
+The lab notebook is `docs/experiments/`: one entry per experiment (`YYYY-MM-DD-<slug>.md`, append-only, written by the lab-reporter and enforced by its hook) and `leaderboard.md`, one table per dataset. Results stay in `RAG_LAB_DATA_DIR\results\retrieval\`; the notebook carries numbers, ids and types only. Numbers the harness does not print (paired comparisons with bootstrap intervals, search time per index) are derived by the orchestrator into `results\retrieval\e1-derived\` and marked "derived" in the entry.
+
+The first round (2026-12-12) measured chunk sizes 300 to 5000 with vector-only search on four sets, retrieval only. The entry is `docs/experiments/2026-12-12-e1-chunk-sizes-vector.md`.
+
+Known limit found in that round: the harness's upload step stops on a 409 from `MAX_ACTIVE_INDEX_BUILDS_PER_USER` (its index step waits one out), and the preflight does not check that cap. Until it is fixed, raise the cap for a sweep that uploads more than one new document (the README lists the caps).
+
+> [!NOTE]
+> **Decision:** the notebook names the Spanish evaluation sets only by aliases, `es-multi` and `es-single`, and leaves out their question ids, which name the documents (2026-12-12, the owner's decision). The repository will be public, and one of the sources has no stated license. The English sets keep their file names, as in the design. The mapping is private, in `RAG_LAB_DATA_DIR\eval\set-aliases.json`.
