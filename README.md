@@ -158,7 +158,7 @@ The hooks that limit the agents have their own tests: `node --test .claude/hooks
 
 ## Evaluation harness
 
-`npm run eval:retrieval` (`src/eval/`) runs the questions of an evaluation set through the API as the harness account. It uploads the evaluation documents (or reuses them by `contentHash`), builds one index per chunk size, searches each question twice per size (a wide run with `topK` 30 and `minScore` 0, and a reference run with the default configuration; every other point of the grid is derived from the wide run), and writes recall@k and the rank of the annotated evidence passage, latency p50 and p95, and embedding tokens. Nothing it needs is in the repository.
+`npm run eval:retrieval` (`src/eval/`) runs the questions of an evaluation set through the API as the harness account. It uploads the evaluation documents (or reuses them by `contentHash`), builds one index per chunk size, searches each question twice per size (a wide run with `topK` 30 and `minScore` 0, and a reference run with the default configuration; every other point of the grid is derived from the wide run), and writes recall@k and the rank of the annotated evidence passage, latency p50 and p95, and embedding tokens. A case of the set may carry an optional `questionType` (`direct`, `paraphrase`, `two-passage`, `cross-reference` or `unanswerable`; a set gives it to all its cases or to none); the harness then reports the retrieval numbers per type as well as overall (`byType` in `summary.json`, one line per type in the printed summary). Nothing it needs is in the repository.
 
 ```powershell
 npm run eval:retrieval -- --set=<name> --check
@@ -174,7 +174,7 @@ npm run eval:retrieval -- --set=<name> --sizes=300,500 --repeat=1
 | `--sizes=300,500` | The chunk sizes to sweep, each one of the allowed sizes (default: all six) |
 | `--questions=q1,q2` | Only these question ids (default: the whole set) |
 | `--repeat=1` | How many times each search is made; more adds samples to the latency figures |
-| `--check` | Offline: loads the set and matches the evidence against local chunking. No API call, no model call, no cap spent, no account needed |
+| `--check` | Offline: loads the set and matches the evidence against local chunking. No API call, no model call, no cap spent, no account needed. It also prints the cases, answerable cases and evidence not found for each question type present |
 | `--build-timeout-minutes=60` | How long to wait for one index to be built |
 
 Exit code: 0 done, 1 refused before spending anything or stopped, 2 done with some questions that failed.

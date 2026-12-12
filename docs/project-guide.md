@@ -812,6 +812,14 @@ The one-at-a-time set, the waiting count and the per-minute counter are in memor
 
 The harness uses its own `OLLAMA_BASE_URL` to read the model digests, and that address is not compared with the API's (a mismatch would record another machine's models). Its client retries a 429 that says when its window resets, and a 503 (up to three more times); a 504 is not retried, and a daily 429 stops the sweep.
 
+**Question types (2026-12-11).** A case may carry `questionType`: `direct`, `paraphrase`, `two-passage`, `cross-reference` or `unanswerable` (`QUESTION_TYPES` in `evaluationSet.ts`, in that order). The harness reports the retrieval metrics per type as well as overall:
+
+- `summary.json`: `sizes["<size>"].byType["<type>"]`, the last key of a size, `null` for a set without types. A group has the overall's recall keys (`questions`, `answerable`, `evidenceFound`, `unmatched`, `failed`, `hitAtK`, `fullAtK`, `contextAtK`, `rank`, `reference`, `topScore`) and no latency or tokens (they do not depend on the type, and the groups are small). `reference.noMatch` counts searches of the default configuration that found nothing: for an answerable group that is a miss, for the `unanswerable` group it is the correct "nothing found". With `--repeat` it counts searches, not questions.
+- `manifest.json`: `set.questionTypes`, the sweep's cases per type, or `null`. Every `runs.jsonl` line has `questionType` (`null` for an untyped set). The `runs` table does not learn the type; layer 10 joins result lines to runs by `runId`.
+- Printed, per size: `  by question type:` and one line per type present, in the fixed order: `    <type>: <n> questions, hit@k 1: ...` for the answerable types, and `    unanswerable: <n> questions, searches that found nothing at the default configuration: <n>, top-1 score (p50/p95): ...`. The size line and each type line end with `, failed: <n>` when searches or index builds failed.
+- `--check` prints `Question type <type>: <n> cases, <n> answerable, evidence not found for <n>` for each type present, or `Question types: none in this set`.
+- There is no format version field: only keys were added, and an old file is told apart by the missing keys.
+
 ### Tests
 
 The search, the caps, the timeouts and the turn have their own route tests with the fake Ollama (`search*.test.ts`); `retrieval.test.ts` and `questionAdmission.test.ts` test the services against the database; `runsTable.test.ts` proves the table's checks and grants; the harness has its own folder, `test/eval/`, with the harness test running the app in the same process against a temporary data folder. Exact scores come from integer vectors (a question `e0` and a chunk `(3, 4, 0, ...)` give a cosine of exactly 0.6), so a score equal to `minScore` can be tested.
@@ -904,5 +912,38 @@ The search, the caps, the timeouts and the turn have their own route tests with 
 
 > [!NOTE]
 > **Decision (a closed socket at the controller):** the search controller aborts at once when the request is destroyed or the response closed (2026-11-27, the owner's decision). A client that hung up while its request waited in a middleware never raises "close" again, so without this the question would be admitted and embedded for nobody.
+
+> [!NOTE]
+> **Decision (question types, D1: the shape of the results):** the numbers by type go in `summary.json` under `sizes["<size>"].byType["<type>"]` (last key; `null` for an untyped set), with the overall's recall keys and no latency or tokens (2026-12-11, the owner's decision, approved with the plan). `manifest.json` gets `set.questionTypes` and every `runs.jsonl` line gets `questionType`. The printed summary has one compact line per type (hit@k for the answerable types; the found-nothing count and the top-1 score for `unanswerable`), with the detail only in `summary.json`: the owner chose the compact line over a full block per type. There is no format version field. The shape is made for the playground analytics of layer 10 to read directly; no chart is built now.
+
+> [!NOTE]
+> **Decision (question types, D2: no "untyped" group):** a set without types gives `byType: null`, not a group for the untyped cases (2026-12-11, the owner's decision).
+
+> [!NOTE]
+> **Decision (question types, D3: a mixed set is refused):** a set where some cases have a `questionType` and some do not is refused, naming the untyped ids (2026-12-11, the owner's decision). It is checked over the whole file, even with `--questions`, so a subset cannot hide a mixed set.
+
+> [!NOTE]
+> **Decision (question types, D4: exact values):** the value must be one of the five, exactly as written: no trimming, no case folding, and `null` is refused (2026-12-11, the owner's decision). The refusal names the case id and never repeats the value, which comes from private data.
+
+> [!NOTE]
+> **Decision (question types, D5: the type must agree with the case):** `unanswerable` if and only if `unanswerable: true`; `two-passage` and `cross-reference` need at least two evidence passages (2026-12-11, the owner's decision). That is the owner's annotation convention, and the Spanish evaluation sets already follow it.
+
+> [!NOTE]
+> **Decision (question types, D6: fixed order, closed list):** the groups come in the order direct, paraphrase, two-passage, cross-reference, unanswerable, built by walking the closed list in the code and never from keys in a file (2026-12-11, the owner's decision). A key from a file could carry private text into the results.
+
+> [!NOTE]
+> **Decision (question types, D7: which groups appear):** a type with no case in the sweep is left out; a type whose cases all failed at a size stays, with their ids in `failed` (2026-12-11, the owner's decision). The cases that have no line at a size (their index failed) still belong to their type.
+
+> [!NOTE]
+> **Decision (question types, D8: `--check`):** `--check` prints one line per type present (cases, answerable, evidence not found), or "Question types: none in this set" (2026-12-11, the owner's decision).
+
+> [!NOTE]
+> **Decision (question types, D9: the sets are not named):** these docs do not name the new Spanish evaluation sets (2026-12-11, the owner's decision), since a set's name is part of the private data.
+
+> [!NOTE]
+> **Decision (question types, audit: failures show in the printed lines):** the size line and each type line end with `, failed: <n>` when searches or index builds failed (2026-12-11, from the audit's finding F1, confirmed by the finding-verifier). Without it a group where everything failed read as a real result of zeros.
+
+> [!NOTE]
+> **Decision (question types, audit: control characters in ids):** the loader refuses a case id with a control character (C0, DEL or C1: U+0000 to U+001F and U+007F to U+009F), naming the case by its 1-based position and never echoing the id (2026-12-11, from the audit's finding F3, confirmed by the finding-verifier). The orchestrator chose the character class without asking the owner; the owner can reverse it. An id reaches the terminal and the logs, where such a character could move the cursor or start a terminal sequence.
 
 The output comments of the harness (`results.ts`, `retrievalHarness.ts`) say that the results hold the documents' file names as well as ids and numbers, and that they go only to the private data folder and the operator's terminal. `timings.waitMs` is the wait for the model's turn only; the wait for the day's count is not part of it.
