@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import * as evaluationSet from "../../src/eval/evaluationSet.js";
 import { loadEvaluationSet } from "../../src/eval/evaluationSet.js";
 
 // The loader of an evaluation set (D15 and the orchestrator's refinements). The set is a JSON file of cases; every set and text in
@@ -12,14 +13,24 @@ import { loadEvaluationSet } from "../../src/eval/evaluationSet.js";
 // The contract this file gives the implementation (src/eval/evaluationSet.ts):
 //   loadEvaluationSet(filePath): Promise<{ sha256: string; cases: EvaluationCase[] }>
 //     sha256: of the bytes of the file, in lowercase hexadecimal
-//     EvaluationCase = { id, question, document, answerable, evidence }, and nothing else:
+//     EvaluationCase = { id, question, document, answerable, evidence, questionType }, and nothing else:
 //       document:   the name of the document, from the file name of indexPath without its extension ("data/eval-1000/foo.json" -> "foo")
 //       answerable: false only for a case with unanswerable: true
 //       evidence:   the passages: evidence.quote, then each evidence.additional[].quote; [] for an unanswerable case
+//       questionType: the optional field questionType of the case, one of direct, paraphrase, two-passage, cross-reference, unanswerable
+//                   (QUESTION_TYPES, in that fixed order), exactly as written; null for a case that has none
 //     Fields it does not use (expectedAnswer, mustInclude, mustNotInclude, section, page, chapter, offset, ...) are ignored, not refused.
 //   It rejects, naming every case by its id and never quoting a question or a passage (they are private data), for: a case without an
 //   id (named by its position), indexPath or question, an answerable case without evidence.quote, an indexPath whose document name is
 //   unsafe, and an id that is used twice; and for a file that is not JSON or has no list of cases.
+//   Question types (D3, D4, D5 of the plan):
+//     a questionType that is not exactly one of the five lowercase strings (null, "", another case, spaces around, a non-string,
+//       "two_passage", ...): "case <id> has a questionType that is not one of direct, paraphrase, two-passage, cross-reference,
+//       unanswerable"; the message never repeats the value
+//     a set where some cases have a type and some do not: "questionType is given to N of M cases; these have none: <ids>"
+//     the type unanswerable if and only if unanswerable: true, both directions refused naming the id; a case typed two-passage or
+//       cross-reference needs at least two passages (evidence.quote and at least one evidence.additional), naming the id
+//     the problems are listed together with the other problems of the loader, as ever
 
 let folder = "";
 let counter = 0;
@@ -59,13 +70,13 @@ const messageOf = async (file: string): Promise<string> => {
 };
 
 describe("loadEvaluationSet: what it reads", () => {
-    it("reads an answerable case into { id, question, document, answerable, evidence } and nothing else", async () => {
+    it("reads an answerable case into { id, question, document, answerable, evidence, questionType } and nothing else", async () => {
         const file = await writeSet({ version: 1, description: "An invented set.", cases: [answerable("q-1")] });
 
         const { cases } = await loadEvaluationSet(file);
 
-        assert.deepEqual(cases, [{ id: "q-1", question: "INVENTED-QUESTION-q-1", document: "guide-one", answerable: true, evidence: ["INVENTED-QUOTE-q-1"] }]);
-        assert.deepEqual(Object.keys(cases[0]).sort(), ["answerable", "document", "evidence", "id", "question"]);
+        assert.deepEqual(cases, [{ id: "q-1", question: "INVENTED-QUESTION-q-1", document: "guide-one", answerable: true, evidence: ["INVENTED-QUOTE-q-1"], questionType: null }]);
+        assert.deepEqual(Object.keys(cases[0]).sort(), ["answerable", "document", "evidence", "id", "question", "questionType"]);
     });
 
     it("takes the passages of a case as evidence.quote followed by each additional quote, in order", async () => {
@@ -229,5 +240,227 @@ describe("loadEvaluationSet: what it refuses", () => {
 
     it("rejects with an error for a file that does not exist", async () => {
         await assert.rejects(loadEvaluationSet(path.join(folder, "no-such-set.json")));
+    });
+});
+
+const NOT_ONE_OF = "has a questionType that is not one of direct, paraphrase, two-passage, cross-reference, unanswerable";
+
+const unanswerableCase = (id: string, extra: Record<string, unknown> = {}) => ({
+    id,
+    indexPath: "data/eval-1000/guide-one.json",
+    question: `INVENTED-QUESTION-${id}`,
+    mustInclude: [],
+    mustNotInclude: ["x"],
+    unanswerable: true,
+    ...extra
+});
+
+const twoPassages = { quote: "INVENTED-FIRST-PASSAGE", additional: [{ quote: "INVENTED-SECOND-PASSAGE", page: 3 }] };
+
+describe("loadEvaluationSet: question types", () => {
+    it("exports QUESTION_TYPES: the five values, in the fixed order", () => {
+        assert.deepEqual(Reflect.get(evaluationSet, "QUESTION_TYPES"), ["direct", "paraphrase", "two-passage", "cross-reference", "unanswerable"]);
+    });
+
+    it("reads each of the five types as it is written", async () => {
+        const file = await writeSet({
+            cases: [
+                answerable("q-direct", { questionType: "direct" }),
+                answerable("q-paraphrase", { questionType: "paraphrase" }),
+                answerable("q-two", { questionType: "two-passage", evidence: twoPassages }),
+                answerable("q-cross", { questionType: "cross-reference", evidence: twoPassages }),
+                unanswerableCase("q-none", { questionType: "unanswerable" })
+            ]
+        });
+
+        const { cases } = await loadEvaluationSet(file);
+
+        assert.deepEqual(cases.map((item) => [item.id, item.questionType]), [
+            ["q-direct", "direct"],
+            ["q-paraphrase", "paraphrase"],
+            ["q-two", "two-passage"],
+            ["q-cross", "cross-reference"],
+            ["q-none", "unanswerable"]
+        ]);
+        assert.deepEqual(cases[2].evidence, ["INVENTED-FIRST-PASSAGE", "INVENTED-SECOND-PASSAGE"], "the rest of the case is read as before");
+        assert.equal(cases[4].answerable, false);
+    });
+
+    it("gives questionType null to every case of a set that has no types, answerable or not, and reads the rest as before", async () => {
+        const file = await writeSet({ cases: [answerable("q-1"), unanswerableCase("q-2")] });
+
+        const { cases } = await loadEvaluationSet(file);
+
+        assert.deepEqual(cases, [
+            { id: "q-1", question: "INVENTED-QUESTION-q-1", document: "guide-one", answerable: true, evidence: ["INVENTED-QUOTE-q-1"], questionType: null },
+            { id: "q-2", question: "INVENTED-QUESTION-q-2", document: "guide-one", answerable: false, evidence: [], questionType: null }
+        ]);
+    });
+
+    it("accepts a direct and a paraphrase case with two passages, and a two-passage and a cross-reference case with exactly two", async () => {
+        const file = await writeSet({
+            cases: [
+                answerable("q-direct", { questionType: "direct", evidence: twoPassages }),
+                answerable("q-paraphrase", { questionType: "paraphrase" }),
+                answerable("q-two", { questionType: "two-passage", evidence: twoPassages }),
+                answerable("q-cross", { questionType: "cross-reference", evidence: twoPassages })
+            ]
+        });
+
+        assert.equal((await loadEvaluationSet(file)).cases.length, 4);
+    });
+
+    it("refuses a questionType that is not exactly one of the five values, naming the case and never repeating the value", async () => {
+        const values: unknown[] = ["Direct", "DIRECT", " direct", "direct ", "two_passage", "multi-hop", "", null, 3, true, ["direct"], { type: "direct" }, "INVENTED-QUESTION-q-x"];
+
+        for (const value of values) {
+            const message = await messageOf(await writeSet({ cases: [answerable("q-x", { questionType: value })] }));
+
+            assert.ok(message.includes(`case q-x ${NOT_ONE_OF}`), `${JSON.stringify(value)}: ${message}`);
+        }
+    });
+
+    it("never repeats the value it refuses, whatever it is", async () => {
+        const message = await messageOf(await writeSet({ cases: [answerable("q-x", { questionType: "INVENTED-QUESTION-q-x" })] }));
+
+        assert.ok(message.includes("q-x"), message);
+        assert.ok(!message.includes("INVENTED-QUESTION"), `the message holds the value: ${message}`);
+    });
+
+    it("lists every bad type together with the other problems of the set, and not the sound case", async () => {
+        const message = await messageOf(await writeSet({
+            cases: [
+                answerable("q-badone", { questionType: "Direct" }),
+                answerable("q-badtwo", { questionType: "multi-hop" }),
+                answerable("q-noquestion", { question: "", questionType: "direct" }),
+                answerable("q-ok", { questionType: "paraphrase" })
+            ]
+        }));
+
+        for (const id of ["q-badone", "q-badtwo", "q-noquestion"]) {
+            assert.ok(message.includes(id), `${id} is named: ${message}`);
+        }
+
+        assert.ok(!message.includes("q-ok"), message);
+    });
+
+    it("refuses a set where only some of the cases have a type, saying how many and naming the ones without", async () => {
+        const file = await writeSet({
+            cases: [
+                answerable("q-a", { questionType: "direct" }),
+                answerable("q-b", { questionType: "paraphrase" }),
+                answerable("q-c"),
+                answerable("q-d")
+            ]
+        });
+
+        const message = await messageOf(file);
+
+        assert.ok(message.includes("questionType is given to 2 of 4 cases; these have none: q-c, q-d"), message);
+        assert.ok(!message.includes("q-a") && !message.includes("q-b"), "the cases that have a type are not named");
+    });
+
+    it("counts an unanswerable case without a type as a case without one when the set is mixed", async () => {
+        const file = await writeSet({ cases: [answerable("q-a", { questionType: "direct" }), unanswerableCase("q-none")] });
+
+        const message = await messageOf(file);
+
+        assert.ok(message.includes("questionType is given to 1 of 2 cases; these have none: q-none"), message);
+    });
+
+    it("refuses a case typed unanswerable that does not say unanswerable: true, naming it", async () => {
+        const message = await messageOf(await writeSet({ cases: [answerable("q-ok", { questionType: "direct" }), answerable("q-typeonly", { questionType: "unanswerable" })] }));
+
+        assert.ok(message.includes("q-typeonly"), message);
+        assert.ok(!message.includes("q-ok"), "the sound case is not named");
+    });
+
+    it("refuses a case with unanswerable: true that is typed as another type, naming it", async () => {
+        const message = await messageOf(await writeSet({ cases: [answerable("q-ok", { questionType: "direct" }), unanswerableCase("q-flagonly", { questionType: "paraphrase" })] }));
+
+        assert.ok(message.includes("q-flagonly"), message);
+        assert.ok(!message.includes("q-ok"), "the sound case is not named");
+    });
+
+    it("refuses a two-passage case and a cross-reference case with a single passage, naming each", async () => {
+        const message = await messageOf(await writeSet({
+            cases: [
+                answerable("q-ok", { questionType: "direct" }),
+                answerable("q-twoalone", { questionType: "two-passage" }),
+                answerable("q-crossalone", { questionType: "cross-reference", evidence: { quote: "INVENTED-ONLY-PASSAGE", additional: [] } })
+            ]
+        }));
+
+        assert.ok(message.includes("q-twoalone"), message);
+        assert.ok(message.includes("q-crossalone"), message);
+        assert.ok(!message.includes("q-ok"), "the sound case is not named");
+        assert.ok(!message.includes("INVENTED-ONLY-PASSAGE"), "no passage in the message");
+    });
+});
+
+// An id is printed in the reports and the logs, so it cannot hold a control character (an escape sequence, a line break): the loader
+// refuses it and names the case by its position, never by the id. The characters are built from their code points, so that this file
+// holds none of them.
+describe("loadEvaluationSet: ids with a control character", () => {
+    const at = (...codePoints: number[]): string => String.fromCodePoint(...codePoints);
+    const REFUSED = (position: number) => `case ${position} has an id with a control character`;
+
+    const BAD_CHARACTERS: [string, number][] = [
+        ["U+000A, a line feed", 0x0a],
+        ["U+001B, an escape that starts a terminal sequence", 0x1b],
+        ["U+0009, a tab", 0x09],
+        ["U+0000, a null", 0x00],
+        ["U+007F, a delete", 0x7f],
+        ["U+0085, a next line of the C1 block", 0x85],
+        ["U+009B, a control sequence introducer of the C1 block", 0x9b]
+    ];
+
+    for (const [name, codePoint] of BAD_CHARACTERS) {
+        it(`refuses an id with ${name}, naming the case by its position and not echoing the id`, async () => {
+            const character = at(codePoint);
+            const badId = `a${character}[2Jb`;
+
+            const message = await messageOf(await writeSet({ cases: [answerable("q-fine"), answerable(badId)] }));
+
+            assert.ok(message.includes(REFUSED(2)), message);
+            assert.ok(!message.includes(badId), "the id is not in the message");
+            assert.ok(!message.includes("[2J"), "no piece of the id is in the message");
+            assert.ok(!message.includes(character), "the control character is not in the message");
+            assert.ok(!message.includes("q-fine"), "the sound case is not named");
+        });
+    }
+
+    it("counts the position from 1 in the file, whatever the cases before it", async () => {
+        const message = await messageOf(await writeSet({ cases: [answerable(`a${at(0x0a)}b`), answerable("q-2"), answerable("q-3"), answerable(`c${at(0x1b)}d`)] }));
+
+        assert.ok(message.includes(REFUSED(1)), message);
+        assert.ok(message.includes(REFUSED(4)), message);
+        assert.ok(!message.includes(REFUSED(2)) && !message.includes(REFUSED(3)), message);
+    });
+
+    it("does not call a repeated unsafe id a duplicate, which would print it", async () => {
+        const badId = `a${at(0x1b)}[2Jb`;
+
+        const message = await messageOf(await writeSet({ cases: [answerable(badId), answerable(badId)] }));
+
+        assert.ok(message.includes(REFUSED(1)) && message.includes(REFUSED(2)), message);
+        assert.ok(!message.includes("more than one case"), message);
+        assert.ok(!message.includes(badId), "the id is not in the message");
+    });
+
+    it("lists the case with the unsafe id together with the other problems of the set", async () => {
+        const message = await messageOf(await writeSet({ cases: [answerable(`a${at(0x0a)}b`), answerable("q-noquestion", { question: "" }), answerable("q-ok")] }));
+
+        assert.ok(message.includes(REFUSED(1)), message);
+        assert.ok(message.includes("q-noquestion"), message);
+        assert.ok(!message.includes("q-ok"), message);
+    });
+
+    it("still loads ordinary ids: slugs, with dots, underscores, digits, capitals and an inner space", async () => {
+        const ids = ["q-1", "doc.v2_final", "Q_007", "q 1"];
+
+        const { cases } = await loadEvaluationSet(await writeSet({ cases: ids.map((id) => answerable(id)) }));
+
+        assert.deepEqual(cases.map((item) => item.id), ids);
     });
 });

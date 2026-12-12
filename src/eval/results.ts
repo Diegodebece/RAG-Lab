@@ -1,5 +1,7 @@
 import { appendFile, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { QUESTION_TYPES } from "./evaluationSet.js";
+import type { QuestionType } from "./evaluationSet.js";
 import { contextAtK, fullAtK, hitAtK, nearestRankPercentile, topScore } from "./metrics.js";
 import type { Match, Passage } from "./metrics.js";
 
@@ -7,6 +9,9 @@ import type { Match, Passage } from "./metrics.js";
 // search) and summary.json (the numbers), and what it prints. Everything here is ids, numbers and the names of the documents (the
 // owner's own file names), and it goes only to the private data folder and to the operator's terminal: never a question, a passage,
 // a piece of a document, a password or a token.
+//
+// The numbers of a size are given overall and, for a set whose cases have a question type, for each type too (byType). The groups are
+// built by walking the five types in their fixed order, from the cases of the sweep, never from the keys of a file.
 
 export const RECALL_KS = [1, 3, 5, 10, 20, 30];
 export const CONTEXT_WINDOWS = [1, 2];
@@ -24,6 +29,8 @@ export interface SearchTimings {
 // One search, as one line of runs.jsonl. A search that failed has no run id, no matches and no timings.
 export interface RunLine {
     questionId: string;
+    // the type of the case; null for a case of a set that has no types
+    questionType: QuestionType | null;
     answerable: boolean;
     chunkSize: number;
     // which of the repeats of the sweep this is, from 1
@@ -67,8 +74,8 @@ export interface LatencySummary {
     roundTripMs: Percentiles | null;
 }
 
-export interface SizeSummary {
-    chunkCount: number;
+// The numbers of a group of questions (all of a size, or those of one question type): what recall needs, and no latency or tokens.
+export interface GroupSummary {
     questions: number;
     answerable: number;
     evidenceFound: number;
@@ -83,9 +90,22 @@ export interface SizeSummary {
     rank: { mean: number | null; median: number | null; notInTop30: number };
     // the default configuration: its context recall (the evidence inside its matches and their neighbors) and its searches that found nothing
     reference: { contextRecall: number | null; noMatch: number };
+    topScore: { answerable: Percentiles | null; unanswerable: Percentiles | null };
+}
+
+// A size is the overall group plus its chunk count, latency and tokens. byType (last key) has a group for each question type that has a
+// case in the sweep, in the fixed order of QUESTION_TYPES; it is null for a sweep whose cases have no type.
+export interface SizeSummary extends GroupSummary {
+    chunkCount: number;
     latency: { wide: LatencySummary; reference: LatencySummary };
     tokens: { mean: number | null; total: number };
-    topScore: { answerable: Percentiles | null; unanswerable: Percentiles | null };
+    byType: Partial<Record<QuestionType, GroupSummary>> | null;
+}
+
+// a case of the sweep, as the summary needs it: the cases that have no line at a size (their index failed) still belong to a type
+export interface SweepCase {
+    id: string;
+    questionType: QuestionType | null;
 }
 
 export interface Summary {
@@ -119,8 +139,9 @@ const latencyOf = (lines: RunLine[]): LatencySummary => {
     };
 };
 
-// The numbers of one chunk size, from its lines. `chunkCount` is the chunks of the indexes of that size, every document together.
-export const summarizeSize = (lines: RunLine[], chunkCount: number, failedAtThisSize: string[]): SizeSummary => {
+// The recall numbers of a group of questions, from the lines of that group alone; `failedAtThisSize` are the ids of the group's cases that
+// have no line because their index failed.
+const summarizeGroup = (lines: RunLine[], failedAtThisSize: string[]): GroupSummary => {
     const wide = lines.filter((line) => line.kind === "wide");
     const reference = lines.filter((line) => line.kind === "reference");
     const answered = wide.filter((line) => line.status !== "failed");
@@ -135,7 +156,6 @@ export const summarizeSize = (lines: RunLine[], chunkCount: number, failedAtThis
     const unmatchedLines = wide.filter((line) => line.answerable && line.evidenceFound === false);
 
     return {
-        chunkCount,
         questions: unique(wide.map((line) => line.questionId)).length,
         answerable: unique(wide.filter((line) => line.answerable).map((line) => line.questionId)).length,
         evidenceFound: unique(scored.map((line) => line.questionId)).length,
@@ -159,16 +179,48 @@ export const summarizeSize = (lines: RunLine[], chunkCount: number, failedAtThis
             ),
             noMatch: reference.filter((line) => line.status === "no_match").length
         },
-        latency: { wide: latencyOf(wide), reference: latencyOf(reference) },
-        tokens: (() => {
-            const counted = lines.flatMap((line) => (line.tokens === null ? [] : [line.tokens]));
-
-            return { mean: mean(counted), total: counted.reduce((sum, value) => sum + value, 0) };
-        })(),
         topScore: {
             answerable: percentiles(answered.filter((line) => line.answerable).flatMap((line) => topScore(line.matches) ?? [])),
             unanswerable: percentiles(answered.filter((line) => !line.answerable).flatMap((line) => topScore(line.matches) ?? []))
         }
+    };
+};
+
+// The numbers of one chunk size, from its lines, overall and by question type. `chunkCount` is the chunks of the indexes of that size,
+// every document together. `sweepCases` are all the cases of the sweep (those of --questions only): a type is a group when one of them
+// has it, even if every one of its cases failed, and the groups come in the order of QUESTION_TYPES.
+export const summarizeSize = (lines: RunLine[], chunkCount: number, failedAtThisSize: string[], sweepCases: SweepCase[]): SizeSummary => {
+    const overall = summarizeGroup(lines, failedAtThisSize);
+    const wide = lines.filter((line) => line.kind === "wide");
+    const reference = lines.filter((line) => line.kind === "reference");
+    const counted = lines.flatMap((line) => (line.tokens === null ? [] : [line.tokens]));
+
+    const byType: Partial<Record<QuestionType, GroupSummary>> = {};
+
+    for (const type of QUESTION_TYPES) {
+        const ids = new Set(sweepCases.filter((item) => item.questionType === type).map((item) => item.id));
+
+        if (ids.size > 0) {
+            byType[type] = summarizeGroup(lines.filter((line) => ids.has(line.questionId)), failedAtThisSize.filter((id) => ids.has(id)));
+        }
+    }
+
+    return {
+        chunkCount,
+        questions: overall.questions,
+        answerable: overall.answerable,
+        evidenceFound: overall.evidenceFound,
+        unmatched: overall.unmatched,
+        failed: overall.failed,
+        hitAtK: overall.hitAtK,
+        fullAtK: overall.fullAtK,
+        contextAtK: overall.contextAtK,
+        rank: overall.rank,
+        reference: overall.reference,
+        latency: { wide: latencyOf(wide), reference: latencyOf(reference) },
+        tokens: { mean: mean(counted), total: counted.reduce((sum, value) => sum + value, 0) },
+        topScore: overall.topScore,
+        byType: Object.keys(byType).length === 0 ? null : byType
     };
 };
 
@@ -183,14 +235,19 @@ const showLatency = (latency: LatencySummary): string =>
 
 const showByK = (values: Record<string, number | null>): string => RECALL_KS.map((k) => `${k}: ${show(values[String(k)])}`).join("  ");
 
+// the end of the line of a size or a type that has questions that were not answered, so that a failed search does not read as an empty result
+const showFailed = (failed: string[]): string => (failed.length === 0 ? "" : `, failed: ${failed.length}`);
+
 // The lines a sweep prints: for each size its chunk count, the questions, the recall, the rank, the default configuration, the latency
-// (p50/p95), the tokens and the top-1 scores, and then every warning. Numbers and ids only.
+// (p50/p95), the tokens and the top-1 scores, then, for a set with question types, a line for each type present (hit@k, or for the
+// unanswerable ones the default searches that found nothing and the top-1 score), and then every warning. Numbers and ids only. The
+// line with the question counts of a size, and the line of a type, end with ", failed: <n>" when some of their questions failed.
 export const formatSummary = (summary: Summary): string[] => {
     const lines: string[] = [`Sweep ${summary.sweepId}`];
 
     for (const [size, entry] of Object.entries(summary.sizes)) {
         lines.push(
-            `Chunk size ${size}: ${entry.chunkCount} chunks; ${entry.questions} questions, ${entry.answerable} answerable, evidence found for ${entry.evidenceFound}, not found for ${entry.unmatched.length}`,
+            `Chunk size ${size}: ${entry.chunkCount} chunks; ${entry.questions} questions, ${entry.answerable} answerable, evidence found for ${entry.evidenceFound}, not found for ${entry.unmatched.length}${showFailed(entry.failed)}`,
             `  hit@k    ${showByK(entry.hitAtK)}`,
             `  full@k   ${showByK(entry.fullAtK)}`,
             ...CONTEXT_WINDOWS.map((window) => `  context@k, window ${window}   ${showByK(entry.contextAtK[String(window)])}`),
@@ -201,6 +258,24 @@ export const formatSummary = (summary: Summary): string[] => {
             `  embedding tokens: mean ${show(entry.tokens.mean, 1)}, total ${entry.tokens.total}`,
             `  top-1 score (p50/p95): answerable ${showPercentiles(entry.topScore.answerable)}, unanswerable ${showPercentiles(entry.topScore.unanswerable)}`
         );
+
+        if (entry.byType !== null) {
+            lines.push("  by question type:");
+
+            for (const type of QUESTION_TYPES) {
+                const group = entry.byType[type];
+
+                if (group === undefined) {
+                    continue;
+                }
+
+                lines.push(
+                    (type === "unanswerable"
+                        ? `    ${type}: ${group.questions} questions, searches that found nothing at the default configuration: ${group.reference.noMatch}, top-1 score (p50/p95): ${showPercentiles(group.topScore.unanswerable)}`
+                        : `    ${type}: ${group.questions} questions, hit@k ${showByK(group.hitAtK)}`) + showFailed(group.failed)
+                );
+            }
+        }
     }
 
     if (summary.aborted !== null) {
