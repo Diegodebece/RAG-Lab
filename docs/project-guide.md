@@ -168,10 +168,33 @@ The order in `v1.routes.ts` is: health (public, no database needed) → readines
 | `ModelUnavailableError` | the connection fails, or the answer's body is cut in the middle | 503 |
 | `ModelTimeoutError` (an `AppError`) | the server did not answer within the timeout | 504 "The model server did not answer in time" |
 | `RequestCancelledError` (an `AppError`) | the caller's signal aborted (also one aborted before the call, which sends nothing) | 503 "The request was cancelled"; nobody receives it |
-| `MalformedModelAnswerError` (a plain `Error`) | a body that arrived whole and is not JSON, the wrong number of vectors, a vector of the wrong size, a number beyond the float4 range or all zeros, or a token count that is missing, not a whole number, negative or over 2147483647 (what an integer column holds) | 500 |
-| a plain `Error` | a non-OK answer, an answer of an unexpected shape, a redirect. The text of an error answer is added to the message only for a GET (a POST's answer may quote the document) | 500 |
+| `MalformedModelAnswerError` (a plain `Error`) | a body that arrived whole and is not JSON, the wrong number of vectors, a vector of the wrong size, a number beyond the float4 range or all zeros, or a token count that is missing, not a whole number, negative or over 2147483647 (what an integer column holds), or a body larger than `MAX_OLLAMA_ANSWER_BYTES`, or a `Content-Length` that says so | 500 |
+| a plain `Error` | a non-OK answer, an answer of an unexpected shape, a redirect. The text of an error answer is added to the message only for a GET, at most 200 characters of the first 800 bytes (a POST's answer may quote the document, so its body is cancelled unread) | 500 |
 
 Layer 1 used it for one call, the list of installed models (`listInstalledModelsService`, `GET /api/tags`); layer 4 adds the embed call (`embedTextsService`, `POST /api/embed`) with `truncate: false`, so a text longer than the model's window is an error answer and never a silently shortened vector. It returns one vector of 1024 numbers per text, in order, and the number of tokens Ollama counted (`prompt_eval_count`), which the caller stores. The timeout of an embed batch is `OLLAMA_TIMEOUT_MS` (120000 by default, 1000 to 600000); the check of the installed models after a failed batch has its own 2 s timeout. Token counts of answers arrive in layer 6. `modelTurn.service.ts` makes every request to Ollama wait for its turn, one at a time for the whole API, first come first served (section 11).
+
+The body of every answer is read as a stream and cut at `MAX_OLLAMA_ANSWER_BYTES` (`config/ollama.config.ts`), 479,296 bytes (about 468 KiB). The number is derived from the largest real answer, not chosen: Ollama writes the vectors as `[][]float32` with Go's `encoding/json`, whose longest number is 22 bytes (a minus sign and 21 digits, for 1e20 up to 1e21; the exponent form is at most 15, and real unit vectors take 12 to 17). Add one comma per number, and 3 bytes per vector (brackets and comma): one vector of 1024 numbers is 23,553 bytes, and the batch of `EMBEDDING_BATCH_SIZE` (10) is 235,541 with the two outer brackets. The fields around it (`model`, `total_duration`, `load_duration`, `prompt_eval_count`) measure about 160 bytes, and 4,096 are left for them. The sum is doubled, as a margin for a proxy that indents the JSON, for float64 output and for new fields. The largest answer seen today is about 235,701 bytes, and the list of models of `GET /api/tags` fits about 800 models. A `Content-Length` over the cap is refused before anything is read; a body without one (chunked) is cut while it streams. Over the cap is a `MalformedModelAnswerError` with the message "Ollama answered with a body larger than 479296 bytes": it never repeats any of the body, and it is re-thrown before the mappings of abort, timeout and connection, so indexing fails the build at once ("Indexing failed") with no probe and no attempt counted. A client sees the generic 500. The reader is `readLimitedText` (`utils/readLimitedText.util.ts`), described in the decisions below.
+
+> [!NOTE]
+> **Decision (Ollama answer cap, D1: one cap for every request):** the same `MAX_OLLAMA_ANSWER_BYTES` applies to the embed call and to `GET /api/tags` (2026-12-18, the owner's decision). `embedTextsService` also refuses more than `EMBEDDING_BATCH_SIZE` texts with a plain `Error` before sending anything, because the cap is derived from a batch of that size; the callers send 1 text (a question) or at most 10 (indexing).
+
+> [!NOTE]
+> **Decision (Ollama answer cap, D2: derived, not a setting):** the cap is a constant in `ollama.config.ts`, computed from `EMBEDDING_BATCH_SIZE` and `EMBEDDING_DIMENSIONS`, and not a variable of `.env` (2026-12-18, the owner's decision). The precedent is `DOCUMENT_BODY_LIMIT`. A setting could be set below a real batch and make every indexing fail.
+
+> [!NOTE]
+> **Decision (Ollama answer cap, D3: the numbers):** 22 bytes per number (any float32 that the vector check accepts), 4 KiB for the other fields, and a margin of 2 (2026-12-18, the owner's decision). The arithmetic is in "Model calls" above.
+
+> [!NOTE]
+> **Decision (Ollama answer cap, D4: the header is an early refusal):** a `Content-Length` of plain digits that is over the cap is refused before the body is read; a body without one is cut while it streams (2026-12-18, the owner's decision). With a `Content-Encoding` the header is the compressed size, while the stream is counted on the decompressed bytes, so a gzip bomb is cut by the stream. The header check saves reading; the count of the stream is the guard.
+
+> [!NOTE]
+> **Decision (Ollama answer cap, D5: error bodies):** a non-OK answer to a GET reads at most 800 bytes and keeps 200 characters in the message; a non-OK answer to a POST cancels its body unread (2026-12-18, the owner's decision). A function that shows only a part of a body reads only that part.
+
+> [!NOTE]
+> **Decision (Ollama answer cap, D6: decode once, not fatally):** the bytes are collected and decoded once with a non-fatal UTF-8 decoder (2026-12-18, the owner's decision). The BOM is dropped and an invalid byte becomes U+FFFD, as `response.json()` did, so the behaviour of an answer that was accepted before does not change.
+
+> [!NOTE]
+> **Decision (Ollama answer cap, D7: a util with its own tests):** `readLimitedText(body, maxBytes)` in `utils/readLimitedText.util.ts` returns `{ text, overLimit }` and has its own unit tests (2026-12-18, the owner's decision). It cancels the reader once the cap is passed, and it refuses a `maxBytes` that is not a non-negative safe integer with a `RangeError` (finding F1 of the audit, fixed in this change). Finding F2 of the audit, also fixed: the over-the-cap error is re-thrown ahead of the abort, timeout and connection mappings, so an oversized body is never mistaken for a cancel, a timeout or a lost connection and requeued.
 
 ### Logging
 
@@ -187,7 +210,7 @@ An unexpected error is logged as `describeError(error)` (`utils/describeError.ut
 - **The test database.** `test/setup.ts` runs before every file. It copies `RAG_LAB_TEST_API_DATABASE_URL` (the role `rag_lab_api`) into `DATABASE_URL` and `RAG_LAB_TEST_DATABASE_URL` (the owner `rag_lab`) into `MIGRATION_DATABASE_URL`, and deletes the target when its source is missing (the app then fails with "DATABASE_URL is not set" instead of touching the development database). `test/db/testDatabase.ts` adds a second line of defense: it refuses to empty a database whose name does not end in `_test`.
 - **The owner-pool rule.** The app runs as the API role in the tests, as in production. Everything that changes or inspects the schema goes through an owner pool (`ownerPool` in `testDatabase.ts`): resetting the database, running the migration script, reading `pg_tables` or `to_regclass`. An inspection through the API pool can pass while checking nothing, because the role cannot see a table it has no rights on.
 - **Fixed operational settings.** `test/operationalSettings.ts` sets `HOST`, `PORT`, `TRUSTED_PROXIES`, `CORS_ORIGINS`, the limits (the five of layer 2 included), the token lifetime and `OLLAMA_BASE_URL` to the app's defaults before any module loads, and the child processes the tests start get the same values (`test/childEnvironment.ts`). They are set to values, not deleted, because the app loads `.env` itself and would fill a deleted variable in again.
-- **Test doubles** live in `test/doubles/`. `fakeOllama.ts` is a real HTTP server on a free port; `OLLAMA_BASE_URL` points at a closed port (`http://127.0.0.1:1`) in every test, so a test that forgets to start it gets "connection refused" and never reaches the real models. `pausableProxy.ts` is a TCP proxy that can go silent (connections stay open, no byte travels), which simulates a frozen database.
+- **Test doubles** live in `test/doubles/`. `fakeOllama.ts` is a real HTTP server on a free port; `OLLAMA_BASE_URL` points at a closed port (`http://127.0.0.1:1`) in every test, so a test that forgets to start it gets "connection refused" and never reaches the real models. `pausableProxy.ts` is a TCP proxy that can go silent (connections stay open, no byte travels), which simulates a frozen database. For the byte cap on Ollama's answers (2026-12-18) the fake Ollama has handlers that send a body of a chosen size (`sizedBody`), declare a length and then hold (`declaredLengthThenHold`), gzip (`gzipBody`), never end (`endlessBody`), trickle (`trickleBody`), send a body and then go silent (`bodyThenSilence`) or cut a chunked answer (`chunkedCut`); `embeddings({ padToBytes, chunked })` pads a real answer to a size with `PAD_MARKER`, so a test can check that the marker never reaches an error message. `cutResponse` declares 300,000 bytes, under the cap.
 - **Repository checks** live in `test/repository/` (the invisible-character test).
 - **The `SECRET_KEY` placeholder** is repeated in `test/config/placeholder.ts` and must equal the value in `.env.example`; the app refuses that exact value by name, because it is longer than 32 characters and the length rule would not catch it.
 
@@ -505,7 +528,7 @@ The audits of layer 4 found these. Two are done, and the rest wait (see section 
 > - I2 (layer 10): a new login starts the upload counter from zero, because the counters are keyed by user and token version (related to the per-user limit finding of layer 3, above).
 > - I6 (layer 10): the caps count indexes, not chunks, so a 300-character index costs about 17 times what a 5000-character one does. Layer 10's accounting should weigh the work.
 > - F6 (layer 13): the size of the connection pool.
-> - O3 (layer 13): the answers of Ollama are read with no size limit.
+> - ~~O3 (layer 13): the answers of Ollama are read with no size limit.~~ Done on 2026-12-18 (section 5, "Model calls").
 > - O5 (layer 13): the model is identified by its name, not its digest (already deferred with the image and model digests).
 > - F9 (pending the owner's live test): a 5000-character chunk of dense text (CJK) may exceed the embedding model's context. With `truncate: false` the batch would fail instead of being cut. If it is confirmed, it is an evaluated value and goes through experiment E1.
 > - From the plan: chunk offsets and a `chunker` column (E1); cleanup of old `index_build_usage` rows; the GPU work of deleted builds in layer 10's accounting; queue positions as live events (layer 11); ~~the vector-index measurement, and resolve with a `documentId` (layer 5)~~ resolve with `documentId` is done in layer 5, and the harness that measures the vector index is built (the decision waits for its numbers, section 12); the model warm-up (layer 6); the owner's 1-day document lifetime (layer 13).
@@ -522,7 +545,7 @@ The audits of layer 5 found these. They wait for the layer that makes them matte
 >
 > - O1 (layer 10): per-account caps for the harness account, instead of the owner raising the caps in `.env` for a sweep.
 > - O3 (layer 13): a model digest stored with each index, and a 409 when a question's digest differs from its index's (D2; the harness only records the digests).
-> - O5 (layer 13): the body size of Ollama's answers is not limited (the same as O3 of layer 4; the cheap part, the range of `prompt_eval_count`, is done).
+> - ~~O5 (layer 13): the body size of Ollama's answers is not limited (the same as O3 of layer 4; the cheap part, the range of `prompt_eval_count`, is done).~~ Done on 2026-12-18 (section 5, "Model calls").
 > - I2 (documented; the budget is layer 6's): a search response can reach about 2.25 MB at the largest `topK`, `neighborWindow` and `chunkSize`. It is in the contract notes; the prompt budget of layer 6 is the separate, real limit.
 > - F10 (documented): the resolve hash never equals a run's hash, because they cover different settings. It is a contract note, not a change.
 > - I7 (a contract note): the frontend must show fragment text as plain text, never as HTML.
@@ -530,6 +553,14 @@ The audits of layer 5 found these. They wait for the layer that makes them matte
 > - A cancel releases the model's turn while Ollama may still be working on the request (layer 6, with the answers).
 > - I3 (layers 11 and 13): CORS stays open by default and the image and model digests are not pinned (already deferred above).
 > - Also still deferred, from the plan: I1 and the echo of top-level unknown keys (the shared middleware, layer 6 or 11; the new routes inherit it), I6 (layer 10), the startup check of the API role's grants (layer 13, defence in depth), the prompt budget (layer 6), caps on escalations (layer 8), O4 (layer 6), F9 (the harness reports failed indexes; the 5000-character dense-text finding stays with the owner's live test), cleanup of old `index_build_usage` and `question_usage` rows (layer 10 or 13; runs are kept as history), the 1-day document lifetime (layer 13), the model warm-up (layer 6; the harness leaves its first search out of the latency), CORS and `TRUSTED_PROXIES` (layers 11 and 13), F6 the pool size (layer 13), and the in-memory admission (one process only; layer 13 revisits it).
+
+> [!NOTE]
+> **Decision:** these items stay open after the byte cap on Ollama's answers (2026-12-18):
+>
+> - The 200-character snippet of a GET error answer reaches the log without removing control characters, so the model server could inject log lines (already so before; low).
+> - The 800-byte bound on the body of a GET error answer is not pinned by a test.
+> - The harness's `src/eval/apiClient.ts` reads the API's answers with no byte limit (already so before; the harness belongs to another task).
+> - A future `/api/chat` or streamed (NDJSON) answer needs its own cap, derived from its token caps and read line by line (layers 6 and 11).
 
 ## 10. Process metrics
 
@@ -687,6 +718,7 @@ A timeout takes the probe path like any other failure (changed in round 2): a re
 | Document length | `MAX_DOCUMENT_CHARACTERS` (1,000,000, 1 to 5,000,000) | 400 | UTF-16 units, on the text as sent and again after cleaning |
 | Upload body | derived: 3 bytes per character plus 16 kB | 413 | before the body is parsed |
 | One request to Ollama | `OLLAMA_TIMEOUT_MS` (120000, 1000 to 600000) | the probe path above | one batch |
+| One answer of Ollama | derived: `MAX_OLLAMA_ANSWER_BYTES`, 479,296 bytes (not a variable) | `MalformedModelAnswerError`, the generic 500 or "Indexing failed" | the bytes of the body, on the decompressed stream; a `Content-Length` over it is refused before reading |
 
 The caps on starting a build are checked in this order, so the same request always gets the same refusal: documents of the user (409, uploads only), builds in progress (409), builds of the user in 24 hours (429), builds in all in 24 hours (429), the queue (503), and a copy of the same text (409, uploads only). An accepted build inserts its row in `index_build_usage` in the same transaction that inserts the index, and the counts above are read under two locks: the user's row (`SELECT ... FOR UPDATE` on `users`, so two requests of one user are served one after the other) and then a transaction advisory lock (`LOCK_KEYS.indexingQueue`), always in that order so two requests cannot wait for each other. The second lock is what keeps two users from both taking the last place of a global cap. Before the locks, `POST /documents` refuses a user already at the documents cap before it cleans, hashes or cuts the text, and `POST /documents/:id/indexes` runs the whole check without a lock before it reads and cuts the text; both are only a guess, and the check under the locks is what decides. Those request counters are in memory and reset when the API restarts.
 
@@ -907,7 +939,7 @@ The search, the caps, the timeouts and the turn have their own route tests with 
 > **Decision (the NaN guards):** PostgreSQL sorts NaN above every number, so a chunk whose distance is NaN (a norm that overflows float4; only the owner role can store one) would pass `score >= minScore` and be returned with a score that JSON writes as `null` (2026-11-27, the owner's decision). The search SQL now excludes `NaN` distances, `buildFragments` throws on a score that is not finite, and the timing columns of `runs` are `BETWEEN` checks, which also refuse NaN.
 
 > [!NOTE]
-> **Decision (`prompt_eval_count` is capped at 2^31 - 1):** the embed wrapper accepts the token count only as a whole number from 0 to 2147483647 (2026-11-27, the owner's decision). A larger one is a `MalformedModelAnswerError`, which reaches the client as the existing generic 500, before anything is stored, instead of a database error after the work was done. The rest of the body size of Ollama's answers stays deferred to layer 13.
+> **Decision (`prompt_eval_count` is capped at 2^31 - 1):** the embed wrapper accepts the token count only as a whole number from 0 to 2147483647 (2026-11-27, the owner's decision). A larger one is a `MalformedModelAnswerError`, which reaches the client as the existing generic 500, before anything is stored, instead of a database error after the work was done. The rest of the body size of Ollama's answers was done on 2026-12-18 (section 5, "Model calls").
 
 > [!NOTE]
 > **Decision (the harness refuses a data folder inside any git checkout, and links out of it):** `assertDataDirectory` walks up from the real path of the data folder and refuses any ancestor that holds `.git`, as a folder or as a worktree's `.git` file (2026-11-27, the owner's decision). Checking only the current repository was not enough: a worktree sits inside the main checkout, and a data folder inside that checkout is outside the worktree. `createSweepFolder` also takes the real data path and, after each folder it makes, resolves it and refuses it unless it is inside the data folder, so a junction or symlink that leads into a repository writes nothing there.
