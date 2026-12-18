@@ -1,7 +1,8 @@
 import { after, describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { cutResponse, dropConnection, embeddings, fakeTokenCount, fakeVectorFor, holdRequest, httpError, jsonBody, malformedBody, neverAnswer, redirectTo, startFakeOllama } from "../doubles/fakeOllama.js";
-import type { FakeOllamaHandler } from "../doubles/fakeOllama.js";
+import { PAD_MARKER, bodyThenSilence, cutResponse, dropConnection, embeddings, fakeTokenCount, fakeVectorFor, holdRequest, httpError, jsonBody, malformedBody, neverAnswer, redirectTo, sizedBody, startFakeOllama } from "../doubles/fakeOllama.js";
+import type { FakeOllamaHandler, HeldRequest } from "../doubles/fakeOllama.js";
+import { EMBEDDING_BATCH_SIZE, EMBEDDING_DIMENSIONS } from "../../src/v1/config/indexing.config.js";
 
 // The fake answers on a free port of this computer; the base URL is read when the service loads, so it is set first.
 const fake = await startFakeOllama();
@@ -14,6 +15,7 @@ const { AppError } = await import("../../src/v1/utils/appError.util.js");
 const { ModelUnavailableError } = await import("../../src/v1/utils/modelUnavailableError.util.js");
 const { RequestCancelledError } = await import("../../src/v1/utils/requestCancelledError.util.js");
 const { MalformedModelAnswerError } = await import("../../src/v1/utils/malformedModelAnswerError.util.js");
+const { MAX_OLLAMA_ANSWER_BYTES: cap } = await import("../../src/v1/config/ollama.config.js");
 
 after(async () => {
     await fake.close();
@@ -237,5 +239,213 @@ describe("embedTextsService: a caller that gives up", () => {
             embedTextsService(MODEL, ["a"], { timeoutMs: 200, signal: controller.signal }),
             (error: unknown) => error instanceof AppError && error.status === 504 && !(error instanceof RequestCancelledError)
         );
+    });
+});
+
+// The size of what Ollama answers is limited (MAX_OLLAMA_ANSWER_BYTES, about 468 KiB), and so is what a call may ask: a batch of
+// EMBEDDING_BATCH_SIZE texts at most, which is what the limit is worked out from.
+const MiB = 1024 * 1024;
+
+const failureOf = async (promise: Promise<unknown>): Promise<unknown> => {
+    try {
+        await promise;
+    } catch (error) {
+        return error;
+    }
+
+    return assert.fail("Missing expected rejection: the call returned an answer");
+};
+
+const describeError = (error: unknown): string => (error instanceof Error ? `${error.name}: ${error.message}` : String(error));
+
+const closedWithin = async (held: HeldRequest, milliseconds: number): Promise<void> => {
+    let timer: NodeJS.Timeout | undefined;
+
+    try {
+        await Promise.race([
+            held.closed,
+            new Promise<never>((_, reject) => {
+                timer = setTimeout(() => reject(new Error(`the double was still sending after ${milliseconds} ms: the caller did not hang up`)), milliseconds);
+            })
+        ]);
+    } finally {
+        clearTimeout(timer);
+    }
+};
+
+const textsOf = (count: number): string[] => Array.from({ length: count }, (_, index) => `text ${index}`);
+
+describe("embedTextsService: an answer larger than the limit", () => {
+    for (const chunked of [true, false]) {
+        it(`throws MalformedModelAnswerError, with no word of the body in it, for a well-shaped answer padded to 2 MiB, ${chunked ? "chunked" : "with its Content-Length"}`, { timeout: 10_000 }, async () => {
+            fake.respond("/api/embed", embeddings({ padToBytes: 2 * MiB, chunked }));
+
+            const error = await failureOf(embedTextsService(MODEL, ["a", "b"], { timeoutMs: 5000 }));
+
+            assert.ok(error instanceof MalformedModelAnswerError, `expected a MalformedModelAnswerError, got ${describeError(error)}`);
+            assert.ok(isPlainError(error) && !(error instanceof ModelUnavailableError));
+            assert.match(error.message, /^Ollama answered with a body larger than \d+ bytes$/);
+            assert.ok(!error.message.includes(PAD_MARKER), "the error repeats nothing of the body");
+        });
+    }
+
+    // The worst answer a batch can make: 10 vectors of 1024 numbers, each the longest number Go's encoding/json writes for a float32
+    // that the float4 check accepts (a minus sign and 21 digits: 22 bytes), and durations of 19 digits. The limit must hold it with
+    // room to spare, or a good answer would be refused; this test is the arithmetic of the limit written out.
+    for (const contentLength of [true, false]) {
+        it(`accepts the largest answer a batch can make (every number 22 bytes), ${contentLength ? "with its Content-Length" : "chunked"}, and the limit is at least twice its size`, { timeout: 10_000 }, async () => {
+            assert.equal(typeof cap, "number", "MAX_OLLAMA_ANSWER_BYTES is exported by ollama.config.ts");
+
+            const longestNumber = -1.2345678e20;
+            assert.equal(JSON.stringify(longestNumber).length, 22);
+
+            const vector = new Array<number>(EMBEDDING_DIMENSIONS).fill(longestNumber);
+            const text = JSON.stringify({
+                model: MODEL,
+                embeddings: Array.from({ length: EMBEDDING_BATCH_SIZE }, () => vector),
+                total_duration: 1234567890123456789,
+                load_duration: 1234567890123456789,
+                prompt_eval_count: 7
+            });
+            const size = Buffer.byteLength(text);
+            fake.respond("/api/embed", sizedBody(text, { contentLength }));
+
+            assert.ok(size >= 235_541, `the body is ${size} bytes`);
+
+            const result = await embedTextsService(MODEL, textsOf(EMBEDDING_BATCH_SIZE), { timeoutMs: 5000 });
+
+            assert.equal(result.embeddings.length, EMBEDDING_BATCH_SIZE);
+            assert.deepEqual(result.embeddings[EMBEDDING_BATCH_SIZE - 1], vector);
+            assert.ok(cap >= 2 * size, `the limit, ${cap}, is less than twice the largest answer, ${size}`);
+        });
+    }
+
+    it("accepts a batch of EMBEDDING_BATCH_SIZE texts", { timeout: 5000 }, async () => {
+        fake.respond("/api/embed", embeddings());
+
+        const result = await embedTextsService(MODEL, textsOf(EMBEDDING_BATCH_SIZE), { timeoutMs: 2000 });
+
+        assert.equal(result.embeddings.length, EMBEDDING_BATCH_SIZE);
+    });
+
+    it("throws a plain Error, not an answer error and not 'Ollama is away', for more than EMBEDDING_BATCH_SIZE texts, and sends nothing", { timeout: 5000 }, async () => {
+        fake.respond("/api/embed", embeddings());
+        const before = fake.requests.length;
+
+        const error = await failureOf(embedTextsService(MODEL, textsOf(EMBEDDING_BATCH_SIZE + 1), { timeoutMs: 2000 }));
+
+        assert.ok(error instanceof Error && isPlainError(error), `expected a plain Error, got ${describeError(error)}`);
+        assert.ok(!(error instanceof MalformedModelAnswerError) && !(error instanceof ModelUnavailableError));
+        assert.equal(fake.requests.length, before, "nothing reached Ollama");
+    });
+
+    it("hangs up on the model server at once, and does not wait for the timeout, when it answers an error status to a POST and holds the body open", { timeout: 10_000 }, async () => {
+        const held = bodyThenSilence("{\"error\":\"overloaded", { status: 500 });
+        fake.respond("/api/embed", held.handler);
+
+        // a timeout of 30 s: only giving up on the body can close the connection within the 2 s below
+        const error = await failureOf(embedTextsService(MODEL, ["a"], { timeoutMs: 30_000 }));
+
+        assert.ok(isPlainError(error) && !(error instanceof MalformedModelAnswerError), `expected a plain Error, got ${describeError(error)}`);
+        await closedWithin(held, 2000);
+    });
+});
+
+// What the limit must not change.
+describe("embedTextsService: answers read as before", () => {
+    it("never puts the text of an error answer of a POST in the message: the answer may quote what was sent", { timeout: 5000 }, async () => {
+        fake.respond("/api/embed", sizedBody("{\"error\":\"input too long: secret words\"}", { status: 400, contentLength: true }));
+
+        const error = await failureOf(embedTextsService(MODEL, ["secret words"], { timeoutMs: 2000 }));
+
+        assert.ok(isPlainError(error));
+        assert.equal((error as Error).message, "Ollama answered HTTP 400");
+    });
+
+    it("throws RequestCancelledError, and the double sees the caller go, when the signal aborts while the body is streaming", { timeout: 10_000 }, async () => {
+        const held = bodyThenSilence("{\"model\":\"x\",\"embeddings\":[[0.1, ");
+        fake.respond("/api/embed", held.handler);
+        const controller = new AbortController();
+
+        const pending = embedTextsService(MODEL, ["a"], { timeoutMs: 60_000, signal: controller.signal });
+        pending.catch(() => {});
+        await held.arrived;
+        // the start of the body has reached the caller: the abort is in the middle of reading it
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        controller.abort();
+
+        await assert.rejects(pending, (error: unknown) => error instanceof RequestCancelledError);
+        await closedWithin(held, 3000);
+    });
+
+    it("throws the 504, and not 'Ollama is away', when the timeout fires in the middle of the body", { timeout: 8000 }, async () => {
+        const held = bodyThenSilence("{\"model\":\"x\",\"embeddings\":[[0.1, ");
+        fake.respond("/api/embed", held.handler);
+
+        await assert.rejects(
+            embedTextsService(MODEL, ["a"], { timeoutMs: 500 }),
+            (error: unknown) => error instanceof AppError && !(error instanceof ModelUnavailableError) && error.status === 504
+        );
+        await closedWithin(held, 3000);
+    });
+
+    it("throws MalformedModelAnswerError for a 204 with no body at all", { timeout: 5000 }, async () => {
+        fake.respond("/api/embed", httpError(204));
+
+        await assert.rejects(
+            embedTextsService(MODEL, ["a"], { timeoutMs: 2000 }),
+            (error: unknown) => error instanceof MalformedModelAnswerError && isPlainError(error)
+        );
+    });
+});
+
+// The answer is over the limit as soon as the last byte it may have arrives; closing the connection afterwards may be slow, and a
+// timeout or an abort that lands in that time is not what is wrong with the answer. fetch is replaced by a function that returns a
+// body whose data is all delivered at once and whose cancel() takes 300 ms (a timer, so the timing does not depend on a network):
+// the signal given to fetch does not touch that body, only the slow cancel is in play.
+describe("embedTextsService: an answer over the limit while the connection closes slowly", () => {
+    const SLOW_CANCEL_MS = 300;
+
+    const overLimitBodyWithSlowCancel = (): { response: Response; cancelled: Promise<void> } => {
+        let markCancelled: () => void = () => {};
+        const cancelled = new Promise<void>((resolve) => {
+            markCancelled = resolve;
+        });
+        // no close(): the source has more to say, so reader.cancel() reaches this cancel()
+        const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+                controller.enqueue(new Uint8Array(cap + 1).fill(97));
+            },
+            async cancel() {
+                await new Promise((resolve) => setTimeout(resolve, SLOW_CANCEL_MS));
+                markCancelled();
+            }
+        });
+
+        return { response: new Response(stream, { status: 200, headers: { "Content-Type": "application/json" } }), cancelled };
+    };
+
+    it("throws MalformedModelAnswerError, not the 504, when the timeout fires while the body of an answer over the limit is being cancelled", { timeout: 10_000 }, async (t) => {
+        const { response, cancelled } = overLimitBodyWithSlowCancel();
+        t.mock.method(globalThis, "fetch", async () => response);
+
+        const error = await failureOf(embedTextsService(MODEL, ["a"], { timeoutMs: 100 }));
+
+        assert.ok(error instanceof MalformedModelAnswerError, `expected a MalformedModelAnswerError, got ${describeError(error)}`);
+        assert.match(error.message, /^Ollama answered with a body larger than \d+ bytes$/);
+        await cancelled;
+    });
+
+    it("throws MalformedModelAnswerError, not RequestCancelledError, when the caller aborts while the body of an answer over the limit is being cancelled", { timeout: 10_000 }, async (t) => {
+        const { response, cancelled } = overLimitBodyWithSlowCancel();
+        t.mock.method(globalThis, "fetch", async () => response);
+        const controller = new AbortController();
+        // the data is delivered at once: 100 ms in, the read is over and the cancel is in its 300 ms
+        setTimeout(() => controller.abort(), 100);
+
+        const error = await failureOf(embedTextsService(MODEL, ["a"], { timeoutMs: 60_000, signal: controller.signal }));
+
+        assert.ok(error instanceof MalformedModelAnswerError, `expected a MalformedModelAnswerError, got ${describeError(error)}`);
+        await cancelled;
     });
 });

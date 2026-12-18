@@ -1,4 +1,5 @@
 import { createServer } from "node:http";
+import { gzipSync } from "node:zlib";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 
@@ -68,8 +69,10 @@ export const dropConnection: FakeOllamaHandler = (req) => {
 
 // Sends the status and the start of a body that claims to be much longer, then closes the connection: a server that
 // crashes or loses its connection in the middle of an answer. The caller gets its response, and fails reading the body.
+// The length it claims, 300000 bytes, is under the limit on what Ollama may answer (MAX_OLLAMA_ANSWER_BYTES, 479296): a length
+// over it would be refused from the header, before the body is read, and this is the answer that is cut in the middle of the body.
 export const cutResponse: FakeOllamaHandler = (req, res) => {
-    res.writeHead(200, { "Content-Type": "application/json", "Content-Length": "1000000" });
+    res.writeHead(200, { "Content-Type": "application/json", "Content-Length": "300000" });
     // closed once the bytes have left, so the caller sees a body that stops and not a connection that never opened
     res.write("{\"embeddings\": [[0.1, 0.2, ", () => req.socket.destroy());
 };
@@ -102,6 +105,192 @@ export const holdRequest = (): HeldRequest => {
         arrived,
         closed
     };
+};
+
+// ---- Answers whose body has a size or a shape of its own (the byte limit on what Ollama answers) ----
+//
+// The writers below respect backpressure (they wait for "drain" before writing more), stop at a fixed ceiling and ignore the
+// errors of a caller that hung up, so a caller that reads without a limit waits for the end until its timeout instead of
+// filling the memory of the test process.
+
+const CHUNK_BYTES = 64 * 1024;
+
+// A text the answers of this section put at the start of the padding they add. A test that sends a body too large to be read
+// asserts that this text is nowhere in the error: an error must not repeat what the model server sent.
+export const PAD_MARKER = "PAD-MARKER-9f2c41";
+
+// an answer to a caller that closed the connection is not an error of the double
+const ignoreHangup = (req: IncomingMessage, res: ServerResponse): void => {
+    res.on("error", () => {});
+    req.socket.on("error", () => {});
+};
+
+const hungUp = (res: ServerResponse): boolean => res.destroyed || (res.socket?.destroyed ?? true);
+
+const waitForDrain = (res: ServerResponse): Promise<void> =>
+    new Promise<void>((resolve) => {
+        if (hungUp(res)) {
+            resolve();
+            return;
+        }
+
+        const done = (): void => {
+            res.off("drain", done);
+            res.off("close", done);
+            resolve();
+        };
+
+        res.once("drain", done);
+        res.once("close", done);
+    });
+
+// writes the data in chunks, waiting for the caller to take each one; false when the caller hung up before the end
+const writeInChunks = async (res: ServerResponse, data: Buffer): Promise<boolean> => {
+    for (let offset = 0; offset < data.length; offset += CHUNK_BYTES) {
+        if (hungUp(res)) {
+            return false;
+        }
+
+        if (!res.write(data.subarray(offset, offset + CHUNK_BYTES))) {
+            await waitForDrain(res);
+        }
+    }
+
+    return !hungUp(res);
+};
+
+// a handler that tells the test when its request arrived and when the caller hung up on it
+const heldWith = (answer: FakeOllamaHandler): HeldRequest => {
+    let markArrived: () => void = () => {};
+    let markClosed: () => void = () => {};
+    const arrived = new Promise<void>((resolve) => {
+        markArrived = resolve;
+    });
+    const closed = new Promise<void>((resolve) => {
+        markClosed = resolve;
+    });
+
+    return {
+        handler: (req, res, body) => {
+            markArrived();
+            res.on("close", markClosed);
+            answer(req, res, body);
+        },
+        arrived,
+        closed
+    };
+};
+
+export interface SizedBodyOptions {
+    // true: the answer declares its length (Content-Length, the way Ollama answers when it has the whole body at hand);
+    // false: it is sent in chunks with no length, the way a streamed body is
+    contentLength?: boolean;
+    // 200 unless the test says otherwise
+    status?: number;
+}
+
+// An answer whose body is exactly this text, chunked or with its exact Content-Length, written in 64 KiB pieces so that a body of
+// megabytes does not need a socket buffer of its own.
+export const sizedBody = (text: string, { contentLength = false, status = 200 }: SizedBodyOptions = {}): FakeOllamaHandler => (req, res) => {
+    ignoreHangup(req, res);
+    const data = Buffer.from(text, "utf8");
+
+    res.writeHead(status, contentLength ? { "Content-Type": "application/json", "Content-Length": String(data.length) } : { "Content-Type": "application/json" });
+
+    void (async () => {
+        if (await writeInChunks(res, data)) {
+            res.end();
+        }
+    })();
+};
+
+// Declares a body of `declared` bytes, sends only the prefix and then waits for ever: the answer of a caller that must refuse the
+// body from its header, and does not wait for the bytes. closed tells when the caller hung up.
+export const declaredLengthThenHold = (declared: number, prefix: string): HeldRequest =>
+    heldWith((req, res) => {
+        ignoreHangup(req, res);
+        res.writeHead(200, { "Content-Type": "application/json", "Content-Length": String(declared) });
+        res.write(prefix);
+    });
+
+// A gzip-compressed body (Content-Encoding: gzip) of this text, with the Content-Length of the compressed bytes: a few KB that
+// inflate to megabytes. fetch inflates it, so the caller sees the text.
+export const gzipBody = (text: string): FakeOllamaHandler => (req, res) => {
+    const compressed = gzipSync(Buffer.from(text, "utf8"));
+
+    res.writeHead(200, { "Content-Type": "application/json", "Content-Encoding": "gzip", "Content-Length": String(compressed.length) }).end(compressed);
+};
+
+export interface EndlessBodyOptions {
+    // stops writing after this many bytes, and then holds the connection open without ending the body
+    ceilingBytes: number;
+    status?: number;
+    // what the body starts with; `a` until the ceiling after it
+    prefix?: string;
+}
+
+// An answer with no Content-Length and a body that never ends: the prefix and then `a` up to the ceiling, then silence with the
+// connection open. A caller with no limit waits for the end until its timeout; one that reads at most a few bytes and cancels
+// makes `closed` resolve.
+export const endlessBody = ({ ceilingBytes, status = 200, prefix = "{\"pad\":\"" }: EndlessBodyOptions): HeldRequest =>
+    heldWith((req, res) => {
+        ignoreHangup(req, res);
+        res.writeHead(status, { "Content-Type": "application/json" });
+
+        void (async () => {
+            const filler = Buffer.alloc(CHUNK_BYTES, "a");
+            let sent = Buffer.byteLength(prefix);
+
+            if (!res.write(prefix)) {
+                await waitForDrain(res);
+            }
+
+            while (sent < ceilingBytes && !hungUp(res)) {
+                const chunk = filler.subarray(0, Math.min(CHUNK_BYTES, ceilingBytes - sent));
+
+                if (!res.write(chunk)) {
+                    await waitForDrain(res);
+                }
+
+                sent += chunk.length;
+            }
+        })();
+    });
+
+// The body one byte per write, with a pause between the writes: a multibyte character arrives split in pieces.
+export const trickleBody = (text: string, { pauseMs = 2 }: { pauseMs?: number } = {}): FakeOllamaHandler => (req, res) => {
+    ignoreHangup(req, res);
+    res.writeHead(200, { "Content-Type": "application/json" });
+
+    void (async () => {
+        for (const byte of Buffer.from(text, "utf8")) {
+            if (hungUp(res)) {
+                return;
+            }
+
+            res.write(Buffer.from([byte]));
+            await new Promise((resolve) => setTimeout(resolve, pauseMs));
+        }
+
+        res.end();
+    })();
+};
+
+// The status and the start of a chunked body (no length), and then nothing, with the connection open: an answer that stalls in the
+// middle. closed tells when the caller hung up.
+export const bodyThenSilence = (prefix: string, { status = 200 }: { status?: number } = {}): HeldRequest =>
+    heldWith((req, res) => {
+        ignoreHangup(req, res);
+        res.writeHead(status, { "Content-Type": "application/json" });
+        res.write(prefix);
+    });
+
+// The start of a chunked body (no length), and then the connection is closed: like cutResponse, for an answer that did not declare
+// its length.
+export const chunkedCut = (prefix: string): FakeOllamaHandler => (req, res) => {
+    ignoreHangup(req, res);
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.write(prefix, () => req.socket.destroy());
 };
 
 // What the double calls the embedding of a text: always 1024 numbers (or the dimensions asked for), none of them zero
@@ -142,6 +331,11 @@ export interface EmbeddingsOptions {
     vectors?: Record<string, number[]>;
     // runs after the request arrived and before the answer is sent, for a test that changes the database in the middle of a batch
     beforeAnswer?: (input: string[]) => Promise<void> | void;
+    // adds a `pad` field (it starts with PAD_MARKER) so that the whole body is this many bytes: a well-shaped answer that is far too
+    // large. The body stays valid JSON, and the vectors are the usual ones.
+    padToBytes?: number;
+    // sends the body in chunks with no Content-Length; an answer with padToBytes declares its exact length unless this is true
+    chunked?: boolean;
 }
 
 // The embed endpoint (POST /api/embed): one deterministic vector per input and a prompt_eval_count that is the sum of
@@ -174,6 +368,19 @@ export const embeddings = (options: EmbeddingsOptions = {}): FakeOllamaHandler =
 
         if (!options.omitTokenCount) {
             answer.prompt_eval_count = options.promptTokens ?? input.reduce((sum, text) => sum + fakeTokenCount(text), 0);
+        }
+
+        if (options.padToBytes !== undefined) {
+            const withoutPad = Buffer.byteLength(JSON.stringify({ ...answer, pad: "" }));
+
+            const padLength = Math.max(PAD_MARKER.length, options.padToBytes - withoutPad);
+
+            answer.pad = PAD_MARKER + "p".repeat(padLength - PAD_MARKER.length);
+        }
+
+        if (options.padToBytes !== undefined || options.chunked) {
+            sizedBody(JSON.stringify(answer), { contentLength: !options.chunked })(req, res, body);
+            return;
         }
 
         res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify(answer));

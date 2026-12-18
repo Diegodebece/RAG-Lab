@@ -1,6 +1,6 @@
 import { after, describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { cutResponse, dropConnection, embeddings, embeddingsFor, fakeTokenCount, fakeVectorFor, holdRequest, httpError, jsonBody, malformedBody, modelList, neverAnswer, padVector, redirectTo, startFakeOllama, waitForRequests } from "./fakeOllama.js";
+import { PAD_MARKER, bodyThenSilence, chunkedCut, cutResponse, declaredLengthThenHold, dropConnection, embeddings, embeddingsFor, endlessBody, fakeTokenCount, fakeVectorFor, gzipBody, holdRequest, httpError, jsonBody, malformedBody, modelList, neverAnswer, padVector, redirectTo, sizedBody, startFakeOllama, trickleBody, waitForRequests } from "./fakeOllama.js";
 
 // The double itself: every other test that uses it trusts these behaviors.
 const fake = await startFakeOllama();
@@ -227,5 +227,208 @@ describe("fake Ollama: the embed endpoint", () => {
 
         await waitForRequests(fake, "/api/embed", before + 1, 500);
         await assert.rejects(waitForRequests(fake, "/api/embed", before + 2, 200), /did not receive/);
+    });
+});
+
+// The answers of bodies with a size or a shape of their own, which the tests of the limit on Ollama's answers rely on.
+describe("fake Ollama: the answers with a body of their own", () => {
+    const PENDING = Symbol("pending");
+    const decoder = new TextDecoder();
+
+    // what the promise gives, or PENDING when it has not settled after the time
+    const settledWithin = <T>(promise: Promise<T>, milliseconds: number): Promise<T | typeof PENDING> =>
+        Promise.race([promise, new Promise<typeof PENDING>((resolve) => setTimeout(() => resolve(PENDING), milliseconds))]);
+
+    const hangupWithin = (closed: Promise<void>, milliseconds: number): Promise<void> =>
+        Promise.race([closed, new Promise<void>((_, reject) => setTimeout(() => reject(new Error("the caller's hang-up never reached the double")), milliseconds))]);
+
+    // reads until `bytes` bytes arrived (or the body ended), keeping the reader open
+    const readAtLeast = async (reader: ReadableStreamDefaultReader<Uint8Array>, bytes: number): Promise<{ text: string; received: number }> => {
+        const parts: string[] = [];
+        let received = 0;
+
+        while (received < bytes) {
+            const { done, value } = await reader.read();
+
+            if (done) {
+                break;
+            }
+
+            received += value.length;
+            parts.push(decoder.decode(value, { stream: true }));
+        }
+
+        return { text: parts.join(""), received };
+    };
+
+    const get = (path = "/api/tags"): Promise<Response> => fetch(`${fake.url}${path}`, { signal: AbortSignal.timeout(4000) });
+
+    it("sizedBody() sends the text in chunks, with no Content-Length, and the status it was given (200 by default)", { timeout: 5000 }, async () => {
+        const text = "x".repeat(300_000);
+        fake.respond("/api/tags", sizedBody(text));
+
+        const response = await get();
+
+        assert.equal(response.status, 200);
+        assert.equal(response.headers.get("content-length"), null);
+        assert.equal(await response.text(), text);
+
+        fake.respond("/api/tags", sizedBody("boom", { status: 503 }));
+        const failed = await get();
+
+        assert.equal(failed.status, 503);
+        assert.equal(await failed.text(), "boom");
+    });
+
+    it("sizedBody() with contentLength declares the exact number of bytes of the text, not of its characters", { timeout: 5000 }, async () => {
+        const text = `${"x".repeat(200_000)}\u00f1`;
+        fake.respond("/api/tags", sizedBody(text, { contentLength: true }));
+
+        const response = await get();
+
+        assert.equal(response.headers.get("content-length"), String(200_002), "an n with a tilde is two bytes");
+        assert.equal(await response.text(), text);
+    });
+
+    it("declaredLengthThenHold() declares the length, sends only the prefix, keeps the answer open, and tells when the caller hangs up", { timeout: 8000 }, async () => {
+        const held = declaredLengthThenHold(5_000_000, "{");
+        fake.respond("/api/tags", held.handler);
+
+        const response = await get();
+        const reader = response.body!.getReader();
+        const first = await reader.read();
+
+        assert.equal(response.headers.get("content-length"), "5000000");
+        assert.equal(decoder.decode(first.value), "{");
+        assert.equal(await settledWithin(reader.read(), 300), PENDING, "nothing else comes");
+
+        await reader.cancel();
+        await hangupWithin(held.closed, 3000);
+    });
+
+    it("gzipBody() sends a few KB that fetch inflates to the whole text, with the Content-Length of the compressed bytes", { timeout: 5000 }, async () => {
+        const text = `{"pad":"${"p".repeat(1_000_000)}"}`;
+        fake.respond("/api/tags", gzipBody(text));
+
+        const response = await get();
+
+        assert.equal(response.headers.get("content-encoding"), "gzip");
+        assert.ok(Number(response.headers.get("content-length")) < 10_000, "the bytes on the wire are few");
+        assert.equal(await response.text(), text);
+    });
+
+    it("endlessBody() sends the prefix and then filler up to the ceiling, never ends, and tells when the caller hangs up", { timeout: 8000 }, async () => {
+        const held = endlessBody({ ceilingBytes: 300_000, prefix: "START" });
+        fake.respond("/api/tags", held.handler);
+
+        const response = await get();
+        const reader = response.body!.getReader();
+        const { text, received } = await readAtLeast(reader, 300_000);
+
+        assert.equal(response.status, 200);
+        assert.equal(response.headers.get("content-length"), null);
+        assert.equal(received, 300_000, "it stops at the ceiling");
+        assert.ok(text.startsWith("START" + "a".repeat(20)));
+        assert.equal(await settledWithin(reader.read(), 300), PENDING, "and the body does not end");
+
+        await reader.cancel();
+        await hangupWithin(held.closed, 3000);
+    });
+
+    it("endlessBody() answers with the status it was given, and its closed resolves when the caller reads a little and gives up", { timeout: 8000 }, async () => {
+        const held = endlessBody({ ceilingBytes: 8 * 1024 * 1024, status: 500 });
+        fake.respond("/api/tags", held.handler);
+
+        const response = await get();
+        const reader = response.body!.getReader();
+        const { text } = await readAtLeast(reader, 100);
+
+        assert.equal(response.status, 500);
+        assert.ok(text.startsWith("{\"pad\":\"aaaa"), "the default prefix");
+
+        await reader.cancel();
+        await hangupWithin(held.closed, 3000);
+    });
+
+    it("trickleBody() sends the body one byte per write, so a multibyte character arrives in pieces, and the caller gets the text whole", { timeout: 8000 }, async () => {
+        const text = "{\"name\":\"\u00f1\u65e5\u672c\u{1F600}\"}";
+        fake.respond("/api/tags", trickleBody(text));
+
+        const response = await get();
+        const reader = response.body!.getReader();
+        const first = await reader.read();
+
+        assert.ok(first.value !== undefined && first.value.length < Buffer.byteLength(text), "the first piece is not the whole body");
+
+        const pieces: Uint8Array[] = first.value ? [first.value] : [];
+
+        for (let next = await reader.read(); !next.done; next = await reader.read()) {
+            pieces.push(next.value);
+        }
+
+        assert.equal(Buffer.concat(pieces).toString("utf8"), text);
+    });
+
+    it("bodyThenSilence() sends the prefix of a chunked body and then nothing, with the status it was given, and tells when the caller hangs up", { timeout: 8000 }, async () => {
+        const held = bodyThenSilence("{\"models\":[", { status: 500 });
+        fake.respond("/api/tags", held.handler);
+
+        const response = await get();
+        const reader = response.body!.getReader();
+        const first = await reader.read();
+
+        assert.equal(response.status, 500);
+        assert.equal(response.headers.get("content-length"), null);
+        assert.equal(decoder.decode(first.value), "{\"models\":[");
+        assert.equal(await settledWithin(reader.read(), 300), PENDING);
+
+        await reader.cancel();
+        await hangupWithin(held.closed, 3000);
+    });
+
+    it("chunkedCut() sends the start of a chunked body and closes the connection: reading the body fails, and the answer declared no length", { timeout: 5000 }, async () => {
+        fake.respond("/api/tags", chunkedCut("{\"models\":[{\"na"));
+
+        const response = await get();
+
+        assert.equal(response.status, 200);
+        assert.equal(response.headers.get("content-length"), null);
+        await assert.rejects(response.text(), (error: unknown) => error instanceof TypeError, "a read that ends early");
+    });
+
+    it("embeddings() with padToBytes answers a well-shaped body of exactly that many bytes, with a pad field that starts with PAD_MARKER, and declares its length", { timeout: 8000 }, async () => {
+        fake.respond("/api/embed", embeddings({ padToBytes: 2 * 1024 * 1024 }));
+
+        const response = await embed({ model: "m:1", input: ["first", "second"] });
+        const raw = await response.text();
+        const answer = JSON.parse(raw) as { embeddings: number[][]; prompt_eval_count: number; pad: string };
+
+        assert.equal(Buffer.byteLength(raw), 2 * 1024 * 1024);
+        assert.equal(response.headers.get("content-length"), String(2 * 1024 * 1024));
+        assert.ok(answer.pad.startsWith(PAD_MARKER));
+        assert.deepEqual(answer.embeddings, [fakeVectorFor("first"), fakeVectorFor("second")]);
+        assert.equal(answer.prompt_eval_count, fakeTokenCount("first") + fakeTokenCount("second"));
+    });
+
+    it("embeddings() with chunked sends the usual answer without a Content-Length, and with padToBytes too", { timeout: 8000 }, async () => {
+        fake.respond("/api/embed", embeddings({ chunked: true }));
+        const plain = await embed({ model: "m:1", input: ["first"] });
+
+        assert.equal(plain.headers.get("content-length"), null);
+        assert.deepEqual(((await plain.json()) as { embeddings: number[][] }).embeddings, [fakeVectorFor("first")]);
+
+        fake.respond("/api/embed", embeddings({ chunked: true, padToBytes: 1_000_000 }));
+        const padded = await embed({ model: "m:1", input: ["first"] });
+
+        assert.equal(padded.headers.get("content-length"), null);
+        assert.equal(Buffer.byteLength(await padded.text()), 1_000_000);
+    });
+
+    it("embeddings() without padToBytes keeps its answer as before: no pad field", { timeout: 5000 }, async () => {
+        fake.respond("/api/embed", embeddings());
+
+        const response = await embed({ model: "m:1", input: ["first"] });
+
+        assert.equal("pad" in ((await response.json()) as object), false);
     });
 });
