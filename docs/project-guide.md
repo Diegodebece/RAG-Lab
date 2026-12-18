@@ -964,6 +964,12 @@ Known limit found in that round: the harness's upload step stops on a 409 from `
 > [!NOTE]
 > **Decision:** the notebook names the Spanish evaluation sets only by aliases, `es-multi` and `es-single`, and leaves out their question ids, which name the documents (2026-12-12, the owner's decision). The repository will be public, and one of the sources has no stated license. The English sets keep their file names, as in the design. The mapping is private, in `RAG_LAB_DATA_DIR\eval\set-aliases.json`.
 
+> [!NOTE]
+> **Decision (D12):** the search stays exact, with no approximate vector index (2026-12-17, after E1 round 1; the owner left the choice to the orchestrator). The largest index measured (1,940 chunks) searched in p50 23 / p95 32 ms with the default configuration, less than the question's embedding (about 48 ms), and the largest index the caps allow is about 3,350 chunks. An HNSW index would make results approximate, which breaks the harness's exact derivation of every top k, minimum score and window from the wide run, and pgvector filters after the HNSW scan, so a search of one index could return fewer than top k rows. Revisit when the caps allow much larger indexes or when concurrent searches are measured.
+
+> [!NOTE]
+> **Decision:** E1 round 2 measures the query instruction with two wordings as two arms against raw `vector` at size 1000 (2026-12-17, the owner's decision): "Given a question about a document, retrieve the passages of the document that answer the question" and Qwen's model-card example "Given a web search query, retrieve relevant passages that answer the query", both in English, fixed before the sweep.
+
 ### Round 2: the query instruction (2026-12-17)
 
 Round 2 measures whether putting a fixed instruction before the question helps Qwen3-Embedding, with no re-indexing, at chunk size 1000. The code is `utils/queryText.util.ts` (`toQueryText`), the widened `retrievalMode` cap in `config/configuration.config.ts`, and the harness flag `--retrieval-mode` (section 12). The owner approved the plan on 2026-12-17. The run plan, per set: the same-day `vector` control, then the document arm, then the web_search arm, at `--sizes=1000`, back to back; `es-single` runs first as a smoke test.
