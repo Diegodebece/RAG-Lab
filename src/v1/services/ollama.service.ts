@@ -1,8 +1,9 @@
-import { EMBEDDING_DIMENSIONS, FLOAT4_MAX } from "../config/indexing.config.js";
-import { MAX_REPORTED_TOKENS, OLLAMA_BASE_URL } from "../config/ollama.config.js";
+import { EMBEDDING_BATCH_SIZE, EMBEDDING_DIMENSIONS, FLOAT4_MAX } from "../config/indexing.config.js";
+import { MAX_OLLAMA_ANSWER_BYTES, MAX_REPORTED_TOKENS, OLLAMA_BASE_URL } from "../config/ollama.config.js";
 import { MalformedModelAnswerError } from "../utils/malformedModelAnswerError.util.js";
 import { ModelTimeoutError } from "../utils/modelTimeoutError.util.js";
 import { ModelUnavailableError } from "../utils/modelUnavailableError.util.js";
+import { readLimitedText } from "../utils/readLimitedText.util.js";
 import { RequestCancelledError } from "../utils/requestCancelledError.util.js";
 
 // The wrapper every Ollama call goes through: nothing else in the API calls fetch with the model server's address.
@@ -28,7 +29,15 @@ interface OllamaRequest {
     body?: unknown;
 }
 
-const isModelList = (value: unknown): value is { models: { name: string }[] } =>
+// The text of an error answer to a GET shown in the message: 200 characters, read from at most 800 bytes (4 bytes is the most
+// a character takes in UTF-8)
+const ERROR_DETAIL_MAX_CHARACTERS = 200;
+const ERROR_BODY_MAX_BYTES = 4 * ERROR_DETAIL_MAX_CHARACTERS;
+
+// The same message for a declared length over the limit and for a body cut at it; it never has text of the body
+const OVER_LIMIT_MESSAGE = `Ollama answered with a body larger than ${MAX_OLLAMA_ANSWER_BYTES} bytes`;
+
+const isModelList =(value: unknown): value is { models: { name: string }[] } =>
     typeof value === "object" && value !== null
     && "models" in value && Array.isArray(value.models)
     && value.models.every((model: unknown) => typeof model === "object" && model !== null && "name" in model && typeof model.name === "string");
@@ -39,6 +48,11 @@ const isModelList = (value: unknown): value is { models: { name: string }[] } =>
 // caller may retry later), ModelTimeoutError (504) when it does not answer in time. A non-OK answer is a plain Error: it
 // means a model or version mismatch that retrying will not fix, and a body that arrives whole and is not JSON is a
 // MalformedModelAnswerError, which is a plain Error too.
+//
+// The body is never read without a limit. A Content-Length over MAX_OLLAMA_ANSWER_BYTES is refused before reading; a body
+// without one (chunked) is read as a stream and cut when it passes the limit. Both are a MalformedModelAnswerError whose
+// message has no text of the body. The body of a non-OK answer is read only for a GET, at most 800 bytes (the 200 characters
+// shown, at up to 4 bytes each); that of a POST is cancelled unread.
 const requestOllama = async ({ method, path, body }: OllamaRequest, { timeoutMs, signal }: RequestOptions): Promise<unknown> => {
     if (signal?.aborted) {
         throw new RequestCancelledError();
@@ -58,16 +72,44 @@ const requestOllama = async ({ method, path, body }: OllamaRequest, { timeoutMs,
         });
 
         if (!response.ok) {
-            // the text of an error answer is shown only for a GET: the answer to a POST may quote what was sent
-            const detail = method === "GET" ? `: ${(await response.text()).slice(0, 200)}` : "";
-            throw new Error(`Ollama answered HTTP ${response.status}${detail}`);
+            if (method === "GET") {
+                // the text of an error answer is shown only for a GET: the answer to a POST may quote what was sent
+                const { text } = await readLimitedText(response.body, ERROR_BODY_MAX_BYTES);
+                throw new Error(`Ollama answered HTTP ${response.status}: ${text.slice(0, ERROR_DETAIL_MAX_CHARACTERS)}`);
+            }
+
+            // the body is not read, and the connection is let go
+            await response.body?.cancel().catch(() => undefined);
+            throw new Error(`Ollama answered HTTP ${response.status}`);
+        }
+
+        // a declared length over the limit is refused before a byte is read (a length that is not plain digits is ignored, and
+        // the stream below is cut at the limit all the same)
+        const declaredLength = response.headers.get("Content-Length");
+
+        if (declaredLength !== null && /^\d+$/.test(declaredLength) && Number(declaredLength) > MAX_OLLAMA_ANSWER_BYTES) {
+            await response.body?.cancel().catch(() => undefined);
+            throw new MalformedModelAnswerError(OVER_LIMIT_MESSAGE);
         }
 
         try {
-            return await response.json();
+            const { text, overLimit } = await readLimitedText(response.body, MAX_OLLAMA_ANSWER_BYTES);
+
+            if (overLimit) {
+                throw new MalformedModelAnswerError(OVER_LIMIT_MESSAGE);
+            }
+
+            const parsed: unknown = JSON.parse(text);
+
+            return parsed;
         } catch (error) {
             // a read cut short by the timeout or the caller is handled below
             if (signal?.aborted || timeout.aborted) {
+                throw error;
+            }
+
+            // an answer that is too large is wrong, not a connection that failed: retrying it would only repeat it
+            if (error instanceof MalformedModelAnswerError) {
                 throw error;
             }
 
@@ -132,6 +174,12 @@ const isVector = (value: unknown): value is number[] =>
 // in order, and the token count Ollama reported, so the caller can store it. An answer that does not have exactly that
 // shape is a MalformedModelAnswerError.
 export const embedTextsService = async (model: string, texts: string[], options: RequestOptions): Promise<EmbedResult> => {
+    // MAX_OLLAMA_ANSWER_BYTES is sized for the answer to one batch: more texts than a batch would make a legitimate answer
+    // larger than the limit, so it is refused before anything is sent. A caller that breaks this is a bug, not an input.
+    if (texts.length > EMBEDDING_BATCH_SIZE) {
+        throw new Error(`embedTextsService takes at most ${EMBEDDING_BATCH_SIZE} texts at a time`);
+    }
+
     const body = await requestOllama({ method: "POST", path: "/api/embed", body: { model, input: texts, truncate: false } }, options);
 
     if (typeof body !== "object" || body === null || !("embeddings" in body) || !Array.isArray(body.embeddings)) {
