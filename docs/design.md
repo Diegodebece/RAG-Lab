@@ -137,7 +137,7 @@ profiles.
 
 - Documents belong to one user; admins get the same 404 as anyone else. Builds start only in the document services (`createDocumentService`, `createDocumentIndexService`); `findReadyIndexService` never builds and answers 409 when the index is not ready; `POST /v1/configuration/resolve` stays a dry run that accepts index-time overrides and starts nothing. This closes the layer 3 finding about index-time overrides triggering builds.
 - An upload creates the document and its first index (202), taking a missing `chunkSize` or `embeddingModel` from the default profile through the resolver. A request for an index that is queued, indexing or ready answers 200; a failed one is queued again (202) and counts as a build.
-- Index builds are capped per user and for the server (section 12). The search is exact, with no vector index (HNSW or IVFFlat). Changed on 2026-11-27 (layer 5): layer 5 keeps it exact and builds the measurement (the harness records the search time per index); whether exact search needs HNSW is decided by the owner with the numbers of experiment E1, and an approximate index would itself go through the experiment loop.
+- Index builds are capped per user and for the server (section 12). The search is exact, with no vector index (HNSW or IVFFlat). Changed on 2026-11-27 (layer 5): layer 5 keeps it exact and builds the measurement (the harness records the search time per index); whether exact search needs HNSW is decided by the owner with the numbers of experiment E1, and an approximate index would itself go through the experiment loop. Decided on 2026-12-17 (D12, after E1 round 1): the search stays exact, with no HNSW or IVFFlat index. On the largest index measured (1,940 chunks) a search took p50 23 / p95 32 ms with the default configuration and 32 / 38 ms with the top 30, less than the question's embedding (about 48 ms); the largest index the document cap allows is about 3,350 chunks, extrapolated to about 37 ms. An approximate index would also break the harness's exact derivation of the grid from the wide run. Revisit when the caps allow much larger indexes or when concurrent searches are measured. The owner left the choice to the orchestrator.
 
 **The snapshot and its hash.** Resolving a configuration gives `{ version, settings }` with all eleven settings. Its
 hash is the SHA-256 (hex) of its canonical JSON: keys sorted at every level, no spaces, UTF-8. The profile id and the
@@ -508,7 +508,7 @@ goes through the experiment loop once the layers before it exist.
 | 2 | Accounts and authentication | Users, login, tokens |
 | 3 | Configuration as data | Caps, default profile, user profiles, the snapshot of a question's configuration |
 | 4 | Documents and indexes | One index per chunk size; the indexing queue. Built 2026-11-27 |
-| 5 | Retrieval endpoint | The runs table and the retrieval-only harness. Built 2026-11-27; the outcome of layer 4's D12 (does exact search need HNSW?) is pending the first sweep, E1 |
+| 5 | Retrieval endpoint | The runs table and the retrieval-only harness. Built 2026-11-27; layer 4's D12 decided after E1 round 1 (2026-12-17): the search stays exact |
 | E1 | Retrieval sweeps | Chunk size, chunking, retrieval mode, top_k, neighbors |
 | 6 | Questions | Answers with the small model. Must include the defences against prompt injection from document text (below), with tests |
 | 7 | Answer harness | Scorer, LLM judge, paired statistics |
