@@ -168,6 +168,25 @@ describe("POST /v1/configuration/resolve", () => {
         assert.equal(response.body.data.hash, DEFAULT_SNAPSHOT_HASH);
     });
 
+    it("resolves an override to an instructed retrieval mode, with a hash that is the SHA-256 of its canonical text and not the default hash", { timeout: 15_000 }, async () => {
+        const ana = await createTestUser({ email: "ana@example.com" });
+
+        for (const retrievalMode of ["vector_query_instruction_document", "vector_query_instruction_web_search"]) {
+            const response = await resolve(ana.auth, { overrides: { retrievalMode } });
+
+            assert.equal(response.status, 200, JSON.stringify(response.body));
+            assert.deepEqual(response.body.data.snapshot, { version: 1, settings: { ...DEFAULT_SETTINGS, retrievalMode } });
+            assert.equal(response.body.data.hash, sha256Hex(canonicalText({ version: 1, settings: { ...DEFAULT_SETTINGS, retrievalMode } })), "computed here, from the snapshot");
+            assert.notEqual(response.body.data.hash, DEFAULT_SNAPSHOT_HASH, retrievalMode);
+        }
+
+        const document = await resolve(ana.auth, { overrides: { retrievalMode: "vector_query_instruction_document" } });
+        const webSearch = await resolve(ana.auth, { overrides: { retrievalMode: "vector_query_instruction_web_search" } });
+
+        assert.notEqual(document.body.data.hash, webSearch.body.data.hash, "each mode has its own hash");
+        assert.deepEqual(fake.requests, [], "nothing reached the model server");
+    });
+
     // Layer 4 closes the risk of a question starting an indexing job: resolving a configuration whose chunk size no index of
     // the user's document has (here 300) only reads. It builds nothing, counts nothing against the user's builds of the
     // day and does not ask the model server for anything: only the two document endpoints build indexes.

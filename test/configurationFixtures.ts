@@ -60,7 +60,7 @@ export interface ExpectedDefinition {
 export const SETTING_DEFINITIONS: ExpectedDefinition[] = [
     { key: "chunkSize", label: "Chunk size", kind: "index", type: "integer", allowed: [300, 500, 750, 1000, 2000, 5000] },
     { key: "embeddingModel", label: "Embedding model", kind: "index", type: "string", allowed: ["qwen3-embedding:0.6b"] },
-    { key: "retrievalMode", label: "Retrieval mode", kind: "question", type: "string", allowed: ["vector"] },
+    { key: "retrievalMode", label: "Retrieval mode", kind: "question", type: "string", allowed: ["vector", "vector_query_instruction_document", "vector_query_instruction_web_search"] },
     { key: "topK", label: "Top K", kind: "question", type: "integer", min: 1, max: 30 },
     { key: "minScore", label: "Minimum score", kind: "question", type: "number", min: 0, max: 1, decimals: 2 },
     { key: "neighborWindow", label: "Neighbor window", kind: "question", type: "integer", allowed: [1, 2] },

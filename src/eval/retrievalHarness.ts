@@ -50,6 +50,9 @@ export interface RetrievalSweepOptions {
     questionIds?: string[];
     // how many times each search is made (default 1); more adds samples to the latency
     repeat?: number;
+    // how the question is embedded: one of the retrieval modes the API's caps allow (default "vector"). It goes in the overrides of every
+    // search, and a mode other than vector is part of the name of the results folder
+    retrievalMode?: string;
     // load the set and match the evidence offline, with no request to the API or the model server
     check?: boolean;
     // the repository, which the data folder must be outside of (default: the one this file is in)
@@ -80,6 +83,8 @@ class SweepStop extends Error {}
 
 const EMBEDDING_MODEL: string = SETTING_CAPS.embeddingModel.allowed[0];
 const ALLOWED_SIZES: readonly number[] = SETTING_CAPS.chunkSize.allowed;
+const ALLOWED_MODES: readonly string[] = SETTING_CAPS.retrievalMode.allowed;
+const DEFAULT_MODE = "vector";
 const WIDE_TOP_K: number = SETTING_CAPS.topK.max;
 const WIDE_MIN_SCORE: number = SETTING_CAPS.minScore.min;
 
@@ -96,6 +101,8 @@ const defaultOutput = (line: string): void => {
 const stop = (message: string): never => {
     throw new SweepStop(message);
 };
+
+const MODE_MISMATCH_MESSAGE = "The API reported another retrieval mode than the one the sweep asked for, so its runs would not measure that mode";
 
 const round2 = (value: number): number => Math.round(value * 100) / 100;
 
@@ -153,6 +160,7 @@ interface Prepared {
     unmatched: string[];
     sizes: number[];
     repeat: number;
+    retrievalMode: string;
 }
 
 // The text the server will store for a file: sanitizeText is applied until it changes nothing more, so the server's own pass leaves the
@@ -203,6 +211,13 @@ const prepare = async (options: RetrievalSweepOptions): Promise<Prepared> => {
 
     if (!Number.isInteger(repeat) || repeat < 1) {
         return stop("The repeat count must be a whole number of at least 1");
+    }
+
+    // checked here, against the caps of the code, so a check refuses an unknown mode too, before any request
+    const retrievalMode = options.retrievalMode ?? DEFAULT_MODE;
+
+    if (!ALLOWED_MODES.includes(retrievalMode)) {
+        return stop(`The retrieval mode ${JSON.stringify(retrievalMode.slice(0, 64))} is not one of the allowed modes: ${ALLOWED_MODES.join(", ")}`);
     }
 
     let setFile: string;
@@ -283,7 +298,8 @@ const prepare = async (options: RetrievalSweepOptions): Promise<Prepared> => {
         documents,
         unmatched: prepared.filter((entry) => entry.item.answerable && !entry.found).map((entry) => entry.item.id),
         sizes,
-        repeat
+        repeat,
+        retrievalMode
     };
 };
 
@@ -295,6 +311,7 @@ const printCheck = (prepared: Prepared, output: (line: string) => void): void =>
     const answerable = prepared.cases.filter((entry) => entry.item.answerable).length;
 
     output(`Check: ${prepared.cases.length} cases (${answerable} answerable), ${prepared.documents.size} documents, sizes ${prepared.sizes.join(", ")}`);
+    output(`Retrieval mode: ${prepared.retrievalMode}`);
 
     const typeCounts = countQuestionTypes(prepared.cases.map((entry) => entry.item));
 
@@ -404,6 +421,20 @@ const readCaps = (body: unknown): Caps => {
     }
 
     return caps;
+};
+
+// The retrieval modes the API allows, from the retrievalMode entry of data.settings[] of GET /v1/configuration; a shape this harness does
+// not read stops the sweep, as the caps do.
+const readAllowedModes = (body: unknown): string[] => {
+    const settings = field(body, "data", "settings");
+    const entry = Array.isArray(settings) ? (settings as unknown[]).find((candidate) => textAt(candidate, "key") === "retrievalMode") : undefined;
+    const allowed = field(entry, "allowed");
+
+    if (!Array.isArray(allowed) || !(allowed as unknown[]).every((value) => typeof value === "string")) {
+        return stop("The API did not report its retrieval modes in the shape this harness reads (GET /v1/configuration): is it the same version?");
+    }
+
+    return allowed as string[];
 };
 
 const readExistingDocuments = (body: unknown): ExistingDocument[] => {
@@ -679,8 +710,10 @@ const search = async (
     repeat: number,
     kind: "wide" | "reference",
     warmup: boolean
-): Promise<{ line: RunLine; parsed: ParsedSearch | null }> => {
-    const overrides = kind === "wide" ? { chunkSize: size, topK: WIDE_TOP_K, minScore: WIDE_MIN_SCORE } : { chunkSize: size };
+): Promise<{ line: RunLine; parsed: ParsedSearch | null; modeMismatch: boolean }> => {
+    // the mode is always sent, vector included, so a change of the default of the account never changes what a sweep measures
+    const retrievalMode = context.prepared.retrievalMode;
+    const overrides = kind === "wide" ? { chunkSize: size, retrievalMode, topK: WIDE_TOP_K, minScore: WIDE_MIN_SCORE } : { chunkSize: size, retrievalMode };
     const started = performance.now();
     const response = await context.client.send({ method: "POST", path: `/v1/documents/${document.id}/search`, body: { question: entry.item.question, overrides } });
     const roundTripMs = round2(performance.now() - started);
@@ -707,7 +740,29 @@ const search = async (
 
         return {
             parsed: null,
+            modeMismatch: false,
             line: { ...base, runId: null, configurationHash: null, status: "failed", httpStatus: response.status, error, matches: [], rank: null, tokens: null, timings: null }
+        };
+    }
+
+    // a server that ran another mode than the one asked for would make the whole sweep measure something else. The API stored and counted
+    // this run, so it gets a failed line with its id, and the sweep stops after the caller has written it.
+    if (textAt(parsed.configuration, "settings", "retrievalMode") !== retrievalMode) {
+        return {
+            parsed: null,
+            modeMismatch: true,
+            line: {
+                ...base,
+                runId: parsed.runId,
+                configurationHash: parsed.configurationHash,
+                status: "failed",
+                httpStatus: response.status,
+                error: MODE_MISMATCH_MESSAGE,
+                matches: [],
+                rank: null,
+                tokens: null,
+                timings: null
+            }
         };
     }
 
@@ -716,6 +771,7 @@ const search = async (
 
     return {
         parsed,
+        modeMismatch: false,
         line: {
             ...base,
             runId: parsed.runId,
@@ -779,15 +835,24 @@ const sweepSearches = async (context: Context, ids: Map<string, string>, readyIn
             for (let repeat = 1; repeat <= prepared.repeat; repeat += 1) {
                 const wide = await search(context, entry, document, size, repeat, "wide", first);
                 first = false;
-                const reference = await search(context, entry, document, size, repeat, "reference", false);
+                // after a wide search that showed another mode no reference search is sent
+                const reference = wide.modeMismatch ? null : await search(context, entry, document, size, repeat, "reference", false);
 
-                for (const result of [wide, reference]) {
+                for (const result of reference === null ? [wide] : [wide, reference]) {
                     state.lines.push(result.line);
                     await appendRunLine(String(state.folder), result.line);
 
                     if (result.parsed !== null) {
                         rememberConfigurations(state, size, result.line.kind, result.parsed);
                     }
+                }
+
+                if (wide.modeMismatch || reference?.modeMismatch === true) {
+                    return stop(MODE_MISMATCH_MESSAGE);
+                }
+
+                if (reference === null) {
+                    continue;
                 }
 
                 // under exact search the reference run is what the wide run gives, cut to the default configuration
@@ -878,7 +943,7 @@ const finish = async (context: Context, abortMessage: string | null): Promise<vo
         sizes[String(size)] = summarizeSize(state.lines.filter((line) => line.chunkSize === size), chunkCount, failedHere, sweepCases);
     }
 
-    const summary: Summary = { sweepId, sizes, warnings, aborted: abortMessage };
+    const summary: Summary = { sweepId, retrievalMode: prepared.retrievalMode, sizes, warnings, aborted: abortMessage };
 
     // the configurations of the sweep as hashes: the wide and reference runs as the server reported them, and every point of the grid
     // that the wide run lets one derive (k, minimum score and window), hashed the way the API hashes a configuration
@@ -925,6 +990,7 @@ const finish = async (context: Context, abortMessage: string | null): Promise<vo
         set: { name: options.setName, sha256: prepared.setSha256, cases: prepared.cases.length, questionTypes: countQuestionTypes(prepared.cases.map((entry) => entry.item)) },
         sizes: prepared.sizes,
         repeat: prepared.repeat,
+        retrievalMode: prepared.retrievalMode,
         documents: state.documents,
         indexes: state.indexes,
         caps: state.caps,
@@ -966,6 +1032,12 @@ const runSweep = async (context: Context): Promise<RetrievalSweepOutcome> => {
 
     state.caps = readCaps(configuration.body);
 
+    const allowedModes = readAllowedModes(configuration.body);
+
+    if (!allowedModes.includes(prepared.retrievalMode)) {
+        return stop(`The API does not allow the retrieval mode ${prepared.retrievalMode} (it allows: ${allowedModes.join(", ")}): is it the same version as this harness?`);
+    }
+
     const documentList = await client.send({ method: "GET", path: "/v1/documents" });
 
     if (documentList.status !== 200) {
@@ -978,7 +1050,10 @@ const runSweep = async (context: Context): Promise<RetrievalSweepOutcome> => {
 
     // a sweep never overwrites another
     try {
-        state.folder = await createSweepFolder(prepared.dataDirectory, options.setName, state.startedAt);
+        // a mode other than vector is part of the name, so a sweep in each mode of the same set has a folder of its own
+        const folderName = prepared.retrievalMode === DEFAULT_MODE ? options.setName : `${options.setName}-${prepared.retrievalMode}`;
+
+        state.folder = await createSweepFolder(prepared.dataDirectory, folderName, state.startedAt);
         await createRunsFile(state.folder);
     } catch (error) {
         state.folder = null;

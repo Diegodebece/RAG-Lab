@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: RAG Lab API
-  version: 0.5.0
+  version: 0.6.0
   description: |
     The API contract of RAG Lab for the frontend. Layer 1 (Foundations) added the health check; layer 2 (Accounts and
     authentication) added login, logout and the user endpoints; layer 3 (Configuration as data) added the
@@ -502,6 +502,11 @@ paths:
                       kind: index
                       type: integer
                       allowed: [300, 500, 750, 1000, 2000, 5000]
+                    - key: retrievalMode
+                      label: Retrieval mode
+                      kind: question
+                      type: string
+                      allowed: [vector, vector_query_instruction_document, vector_query_instruction_web_search]
                     - key: topK
                       label: Top K
                       kind: question
@@ -1204,7 +1209,8 @@ paths:
       security:
         - bearerAuth: []
       description: |
-        Retrieval only: there is no answer text yet. It embeds the question with the embedding model, searches the
+        Retrieval only: there is no answer text yet. It embeds the question with the embedding model (with a fixed
+        instruction before it in the two instructed `retrievalMode` values), searches the
         document's ready index exactly (cosine similarity, the best `topK` chunks whose score is at least
         `minScore`) and returns those chunks, the matches, followed by their neighbors within `neighborWindow`.
         It stores one run for the search and returns it. The request waits for the model, so it can take seconds.
@@ -1875,7 +1881,21 @@ components:
           description: Index time.
         retrievalMode:
           type: string
-          enum: [vector]
+          enum: [vector, vector_query_instruction_document, vector_query_instruction_web_search]
+          description: |
+            Question time. What is embedded for the question; the documents are never re-indexed and never get an
+            instruction, so every mode searches the same index.
+
+            - `vector`: the question as it is (trimmed). The default.
+            - `vector_query_instruction_document`: the instruction "Given a question about a document, retrieve the
+              passages of the document that answer the question" is put before the question.
+            - `vector_query_instruction_web_search`: the instruction "Given a web search query, retrieve relevant
+              passages that answer the query" (the example of the Qwen3-Embedding model card) is put before the question.
+
+            An instructed mode embeds `Instruct: <instruction>\nQuery:<question>`: one space after `Instruct:`, a line
+            feed, and no space after `Query:`, the form of the model card's helper. Each value names one fixed text,
+            and the client never sends a text. A new wording would be a new value. Each mode gives a different
+            `configurationHash`. The question's length limit and its stored hash are over the question alone.
         topK:
           type: integer
           minimum: 1
@@ -2411,7 +2431,7 @@ components:
           type: string
           minLength: 1
           maxLength: 1000
-          description: The question, 1 to 1000 characters after trimming (`questions.maxCharacters`). It is embedded as it is, trimmed, with no instruction added.
+          description: The question, 1 to 1000 characters after trimming (`questions.maxCharacters`). The length limit, the stored hash and the stored length are over the trimmed question alone. What is embedded depends on `retrievalMode`: the trimmed question as it is for `vector`, or the question after a fixed instruction for the two instructed modes (see `Settings.retrievalMode`).
         profileId:
           type: string
           format: uuid
@@ -2515,7 +2535,7 @@ components:
             embedding:
               type: integer
               minimum: 0
-              description: The tokens of the question, as the model server counted them.
+              description: The tokens of the embedded text, as the model server counted them. In an instructed retrieval mode that text includes the instruction, so the count is higher than for the same question in `vector`.
         timings:
           type: object
           description: Milliseconds, with two decimals.

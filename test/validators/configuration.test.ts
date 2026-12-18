@@ -32,7 +32,7 @@ describe("the settings schema: values at the edge of their cap", () => {
     const accepted: Record<string, unknown[]> = {
         chunkSize: [300, 500, 750, 1000, 2000, 5000],
         embeddingModel: ["qwen3-embedding:0.6b"],
-        retrievalMode: ["vector"],
+        retrievalMode: ["vector", "vector_query_instruction_document", "vector_query_instruction_web_search"],
         topK: [1, 2, 29, 30],
         minScore: [0, 0.01, 0.3, 0.99, 1],
         neighborWindow: [1, 2],
@@ -108,6 +108,29 @@ describe("the settings schema: values just past their cap", () => {
         refusedWith("answerLanguage", "en ", ONE_OF);
         refusedWith("answerMode", "Baseline", ONE_OF);
         refusedWith("answerMode", "free", ONE_OF);
+    });
+
+    it("refuses a retrieval mode that is not one of the three, with a message that lists all three", () => {
+        const message = "Retrieval mode must be one of vector, vector_query_instruction_document, vector_query_instruction_web_search";
+        const refused = [
+            "vector_query_instruction",
+            "Vector_Query_Instruction_Document",
+            "VECTOR_QUERY_INSTRUCTION_WEB_SEARCH",
+            "vector_query_instruction_document ",
+            " vector_query_instruction_web_search",
+            "vector_query_instruction_a",
+            "vector_query_instruction_document\n",
+            "Given a question about a document, retrieve the passages of the document that answer the question",
+            "Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery:what is a chunk",
+            "hybrid",
+            ""
+        ];
+
+        for (const value of refused) {
+            refusedWith("retrievalMode", value, ONE_OF);
+            assert.deepEqual(messagesOf(settings({ retrievalMode: value })), [message], JSON.stringify(value));
+            assert.deepEqual(messagesOf(validate(completeSettingsSchema, { ...DEFAULT_SETTINGS, retrievalMode: value })), [message], `complete ${JSON.stringify(value)}`);
+        }
     });
 
     it("refuses a value far past the cap: a huge or a very negative number, a 10,000-character text, a path as a model", () => {

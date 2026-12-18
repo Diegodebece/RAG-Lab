@@ -649,6 +649,199 @@ describe("POST /v1/documents/:id/search: an embedding whose token count does not
     });
 });
 
+// The question-time instruction (Qwen3-Embedding's own helper): "Instruct: " + task + "\n" + "Query:" + question. Written out here as
+// literals, with a real line feed, and never read from the app: a test that took its expected text from the app's own constant would
+// agree with a wrong constant.
+const DOCUMENT_PREFIX = "Instruct: Given a question about a document, retrieve the passages of the document that answer the question\nQuery:";
+const WEB_SEARCH_PREFIX = "Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery:";
+const DOCUMENT_MODE = "vector_query_instruction_document";
+const WEB_SEARCH_MODE = "vector_query_instruction_web_search";
+
+const embeddedInputs = (): string[][] => embedRequests().map((entry) => (entry.body as { input: string[] }).input);
+
+describe("POST /v1/documents/:id/search: the instructed retrieval modes", () => {
+    it("embeds the question as an instructed query in document mode: exactly one request, the model of the index, truncate false", { timeout: 20_000 }, async () => {
+        const { user, document } = await seedSearchable("ana@example.com");
+
+        const response = await search(user.auth, document.id, { question: QUESTION, overrides: { retrievalMode: DOCUMENT_MODE } });
+
+        assert.equal(response.status, 200, JSON.stringify(response.body));
+        assert.deepEqual(fake.requests.map((entry) => entry.path), ["/api/embed"], "nothing else is sent");
+        assert.deepEqual(embedRequests()[0].body, { model: "qwen3-embedding:0.6b", input: [`${DOCUMENT_PREFIX}${QUESTION}`], truncate: false });
+    });
+
+    it("embeds the question as an instructed query in web search mode: exactly one request, the model of the index, truncate false", { timeout: 20_000 }, async () => {
+        const { user, document } = await seedSearchable("ana@example.com");
+
+        const response = await search(user.auth, document.id, { question: QUESTION, overrides: { retrievalMode: WEB_SEARCH_MODE } });
+
+        assert.equal(response.status, 200, JSON.stringify(response.body));
+        assert.deepEqual(fake.requests.map((entry) => entry.path), ["/api/embed"], "nothing else is sent");
+        assert.deepEqual(embedRequests()[0].body, { model: "qwen3-embedding:0.6b", input: [`${WEB_SEARCH_PREFIX}${QUESTION}`], truncate: false });
+    });
+
+    it("trims the question before it goes inside the instruction: spaces and line breaks at both ends are gone", { timeout: 20_000 }, async () => {
+        const { user, document } = await seedSearchable("ana@example.com");
+
+        await search(user.auth, document.id, { question: `   \n${QUESTION} \t `, overrides: { retrievalMode: DOCUMENT_MODE } });
+        await search(user.auth, document.id, { question: `  ${QUESTION}  `, overrides: { retrievalMode: WEB_SEARCH_MODE } });
+
+        assert.deepEqual(embeddedInputs(), [[`${DOCUMENT_PREFIX}${QUESTION}`], [`${WEB_SEARCH_PREFIX}${QUESTION}`]]);
+    });
+
+    it("searches with the vector of the instructed text, not the vector of the raw question", { timeout: 20_000 }, async () => {
+        const { user, document } = await seedSearchable("ana@example.com");
+        // the raw question is (1, 0), which finds chunks 3, 2, 1; the instructed text is (4, 3), which finds chunks 2, 1, 3
+        fake.respond("/api/embed", embeddingsFor({ [QUESTION]: [1, 0], [`${DOCUMENT_PREFIX}${QUESTION}`]: [4, 3] }));
+        const matchesOf = (body: { data: { fragments: FragmentBody[] } }): number[] => body.data.fragments.filter((fragment) => fragment.retrieval === "match").map((fragment) => fragment.chunkIndex);
+
+        const plain = await search(user.auth, document.id, { question: QUESTION });
+        const instructed = await search(user.auth, document.id, { question: QUESTION, overrides: { retrievalMode: DOCUMENT_MODE } });
+
+        assert.equal(instructed.status, 200, JSON.stringify(instructed.body));
+        assert.deepEqual(matchesOf(plain.body), [3, 2, 1], "the raw question");
+        assert.deepEqual(matchesOf(instructed.body), [2, 1, 3], "the instructed text: chunk 2 is (4, 3), the same direction as its vector");
+    });
+
+    it("hashes and counts the raw trimmed question, not the instructed text: the same question in vector and in document mode has one hash and one length", { timeout: 20_000 }, async () => {
+        const { user, document } = await seedSearchable("ana@example.com");
+
+        const plain = await search(user.auth, document.id, { question: QUESTION });
+        const instructed = await search(user.auth, document.id, { question: `  ${QUESTION} `, overrides: { retrievalMode: DOCUMENT_MODE } });
+
+        assert.equal(plain.status, 200, JSON.stringify(plain.body));
+        assert.equal(instructed.status, 200, JSON.stringify(instructed.body));
+
+        const [plainRow, instructedRow] = await readRuns();
+        assert.equal(plainRow.id, plain.body.data.id);
+        assert.equal(instructedRow.id, instructed.body.data.id);
+        assert.equal(plainRow.questionHash, questionHashOf(QUESTION));
+        assert.equal(instructedRow.questionHash, questionHashOf(QUESTION), "the HMAC of the raw trimmed question");
+        assert.notEqual(instructedRow.questionHash, questionHashOf(`${DOCUMENT_PREFIX}${QUESTION}`), "not the HMAC of the instructed text");
+        assert.equal(plainRow.questionCharacters, QUESTION.length);
+        assert.equal(instructedRow.questionCharacters, QUESTION.length, "the length of the raw trimmed question");
+        assert.notEqual(plain.body.data.configurationHash, instructed.body.data.configurationHash, "the mode is part of the configuration");
+        assert.equal(plain.body.data.configuration.settings.retrievalMode, "vector");
+        assert.equal(instructed.body.data.configuration.settings.retrievalMode, DOCUMENT_MODE);
+        assert.equal(instructed.body.data.configurationHash, sha256Hex(canonicalText(instructed.body.data.configuration)), "computed here, from the configuration in the answer");
+        assert.equal(instructedRow.configurationHash, instructed.body.data.configurationHash);
+        assert.equal(plainRow.indexId, instructedRow.indexId);
+    });
+
+    it("reports and stores the tokens Ollama counted for the instructed text, in the answer and in the run", { timeout: 20_000 }, async () => {
+        const { user, document } = await seedSearchable("ana@example.com");
+
+        const inDocumentMode = await search(user.auth, document.id, { question: QUESTION, overrides: { retrievalMode: DOCUMENT_MODE } });
+        const inWebMode = await search(user.auth, document.id, { question: QUESTION, overrides: { retrievalMode: WEB_SEARCH_MODE } });
+
+        assert.deepEqual(inDocumentMode.body.data.tokens, { embedding: fakeTokenCount(`${DOCUMENT_PREFIX}${QUESTION}`) });
+        assert.deepEqual(inWebMode.body.data.tokens, { embedding: fakeTokenCount(`${WEB_SEARCH_PREFIX}${QUESTION}`) });
+        assert.notEqual(inDocumentMode.body.data.tokens.embedding, fakeTokenCount(QUESTION), "more than the raw question took");
+
+        const [documentRow, webRow] = await readRuns();
+        assert.equal(documentRow.embeddingTokens, fakeTokenCount(`${DOCUMENT_PREFIX}${QUESTION}`));
+        assert.equal(webRow.embeddingTokens, fakeTokenCount(`${WEB_SEARCH_PREFIX}${QUESTION}`));
+    });
+
+    it("accepts a question of exactly 1000 characters in an instructed mode, though the instructed text is longer, and stores its length as 1000", { timeout: 20_000 }, async () => {
+        const { user, document } = await seedSearchable("ana@example.com");
+        const longest = "q".repeat(1000);
+        fake.respond("/api/embed", embeddingsFor({ [`${DOCUMENT_PREFIX}${longest}`]: [1, 0], [`${WEB_SEARCH_PREFIX}${longest}`]: [1, 0] }));
+
+        const documentMode = await search(user.auth, document.id, { question: longest, overrides: { retrievalMode: DOCUMENT_MODE } });
+        const webMode = await search(user.auth, document.id, { question: `  ${longest}  `, overrides: { retrievalMode: WEB_SEARCH_MODE } });
+
+        assert.equal(documentMode.status, 200, JSON.stringify(documentMode.body));
+        assert.equal(webMode.status, 200, JSON.stringify(webMode.body));
+        assert.deepEqual(embeddedInputs(), [[`${DOCUMENT_PREFIX}${longest}`], [`${WEB_SEARCH_PREFIX}${longest}`]]);
+        assert.deepEqual((await readRuns()).map((run) => run.questionCharacters), [1000, 1000]);
+    });
+
+    it("still refuses a question of 1001 characters in an instructed mode, before anything is sent", { timeout: 20_000 }, async () => {
+        const { user, document } = await seedSearchable("ana@example.com");
+        const rowsBefore = await everyRow();
+
+        await assertRefused(
+            await search(user.auth, document.id, { question: "q".repeat(1001), overrides: { retrievalMode: DOCUMENT_MODE } }),
+            400,
+            { message: "Validation error", details: ["Question cannot have more than 1000 characters"] },
+            rowsBefore
+        );
+    });
+
+    it("uses the instructed mode of a profile, and an override to vector wins over it: the raw question is sent", { timeout: 20_000 }, async () => {
+        const { user, document } = await seedSearchable("ana@example.com");
+        const profileId = await seedProfile(user.id, { retrievalMode: DOCUMENT_MODE });
+
+        const fromProfile = await search(user.auth, document.id, { question: QUESTION, profileId });
+        const overridden = await search(user.auth, document.id, { question: QUESTION, profileId, overrides: { retrievalMode: "vector" } });
+
+        assert.equal(fromProfile.status, 200, JSON.stringify(fromProfile.body));
+        assert.equal(overridden.status, 200, JSON.stringify(overridden.body));
+        assert.equal(fromProfile.body.data.profileId, profileId);
+        assert.equal(fromProfile.body.data.configuration.settings.retrievalMode, DOCUMENT_MODE);
+        assert.equal(overridden.body.data.configuration.settings.retrievalMode, "vector");
+        assert.deepEqual(embeddedInputs(), [[`${DOCUMENT_PREFIX}${QUESTION}`], [QUESTION]]);
+    });
+
+    it("uses the same index in the three modes: no build, no usage row, no chunk embedded, one question embedded per search", { timeout: 30_000 }, async () => {
+        const { user, document, index } = await seedSearchable("ana@example.com");
+        const rowsBefore = [await countRows("index_build_usage"), await countRows("document_indexes"), await countRows("chunks")];
+
+        const answers = [];
+
+        for (const retrievalMode of ["vector", DOCUMENT_MODE, WEB_SEARCH_MODE]) {
+            answers.push(await search(user.auth, document.id, { question: QUESTION, overrides: { retrievalMode } }));
+        }
+
+        for (const answer of answers) {
+            assert.equal(answer.status, 200, JSON.stringify(answer.body));
+            assert.equal(answer.body.data.indexId, index.id);
+        }
+
+        assert.deepEqual([await countRows("index_build_usage"), await countRows("document_indexes"), await countRows("chunks")], rowsBefore, "nothing was built or counted");
+        assert.deepEqual(fake.requests.map((entry) => entry.path), ["/api/embed", "/api/embed", "/api/embed"]);
+        assert.deepEqual(embeddedInputs().map((input) => input.length), [1, 1, 1], "one text per request: the question");
+
+        for (const text of embeddedInputs().flat()) {
+            assert.ok(!CHUNKS.some((chunk) => text.includes(chunk)), `a chunk went to the model server inside "${text.slice(0, 40)}"`);
+        }
+
+        assert.equal(new Set((await readRuns()).map((run) => run.indexId)).size, 1, "the three runs name one index");
+        assert.equal((await readRuns()).length, 3);
+    });
+
+    it("refuses an instruction sent as a setting: instruction and queryInstruction are unknown settings, and nothing is sent to Ollama", { timeout: 20_000 }, async () => {
+        const { user, document } = await seedSearchable("ana@example.com");
+        const rowsBefore = await everyRow();
+
+        for (const key of ["instruction", "queryInstruction"]) {
+            await assertRefused(
+                await search(user.auth, document.id, { question: QUESTION, overrides: { [key]: "Given a question, find the passage" } }),
+                400,
+                { message: "Validation error", details: [`Unknown setting: ${key}`] },
+                rowsBefore,
+                key
+            );
+        }
+    });
+
+    it("refuses an instruction sent next to an instructed mode as the unknown setting it is, and nothing else is reported", { timeout: 20_000 }, async () => {
+        const { user, document } = await seedSearchable("ana@example.com");
+        const rowsBefore = await everyRow();
+
+        for (const key of ["instruction", "queryInstruction"]) {
+            await assertRefused(
+                await search(user.auth, document.id, { question: QUESTION, overrides: { retrievalMode: DOCUMENT_MODE, [key]: "Given a question, find the passage" } }),
+                400,
+                { message: "Validation error", details: [`Unknown setting: ${key}`] },
+                rowsBefore,
+                key
+            );
+        }
+    });
+});
+
 describe("POST /v1/documents/:id/search: what it refuses", () => {
     const ANSWER_SETTINGS: [key: string, label: string, value: string | number][] = [
         ["smallModel", "Small model", "qwen3.5:4b"],
@@ -742,7 +935,8 @@ describe("POST /v1/documents/:id/search: what it refuses", () => {
             [{ topK: 31 }, "Top K must be at most 30"],
             [{ topK: 0 }, "Top K must be at least 1"],
             [{ minScore: 0.305 }, "Minimum score must have at most 2 decimal places"],
-            [{ retrievalMode: "hybrid" }, "Retrieval mode must be one of vector"],
+            [{ retrievalMode: "hybrid" }, "Retrieval mode must be one of vector, vector_query_instruction_document, vector_query_instruction_web_search"],
+            [{ retrievalMode: "vector_query_instruction" }, "Retrieval mode must be one of vector, vector_query_instruction_document, vector_query_instruction_web_search"],
             [{ chunkSize: 400 }, "Chunk size must be one of 300, 500, 750, 1000, 2000, 5000"],
             [{ neighborWindow: 3 }, "Neighbor window must be one of 1, 2"],
             [{ embeddingModel: "other:1" }, "Embedding model must be one of qwen3-embedding:0.6b"]
