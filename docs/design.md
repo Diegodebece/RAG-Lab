@@ -268,6 +268,8 @@ E1 round 2, decided on 2026-12-17 before the sweep:
 - **A default.** Making a wording the default is a separate approval.
 - **Procedure.** The orchestrator derives the paired comparison from `runs.jsonl`, as in round 1, with these checks: the marginal hit@3 per set equals `summary.json`; the index ids at size 1000 are the same across the sweeps and round 1; the control's configuration hashes equal round 1's. The tested statistics come in layer 7.
 
+Decided on 2026-12-18 (after E1 round 2, by the owner, on the analyst's proposal): under the rule above the document arm came out worse (pooled hit@3 -0.055, Bonferroni interval [-0.086, -0.024]) and the web_search arm showed no evidence of a gain (-0.014 [-0.039, 0.010]), so `retrievalMode` stays `vector` and both instructed values stay allowed (retiring them would narrow a cap). E1 is closed: no default changes (size 1000, topK 3, window 1, minScore 0.3). Its remaining items move on: topK 5 becomes the one retrieval arm of E2, pre-registered in E2's plan (primary: pooled paired answer accuracy on answerable cases, topK 5 minus topK 3, bootstrap stratified by set, adopted only if the 95% interval lies above 0; guardrails: abstention accuracy and no set significantly worse; every wrong answer labeled retrieval or answer); reranking, hybrid search, paragraph-aware chunking and the neighbor window go to layer 12+, and retrieval reopens with reranking first if retrieval failures are at least half of the wrong answerable answers in E2 (the threshold is the owner's to confirm with E2's plan). The next loop is layer 6.
+
 ## 8. Agent team
 
 Development agents run on Claude models, not on the local models.
@@ -546,10 +548,10 @@ goes through the experiment loop once the layers before it exist.
 | 3 | Configuration as data | Caps, default profile, user profiles, the snapshot of a question's configuration |
 | 4 | Documents and indexes | One index per chunk size; the indexing queue. Built 2026-11-27 |
 | 5 | Retrieval endpoint | The runs table and the retrieval-only harness. Built 2026-11-27; layer 4's D12 decided after E1 round 1 (2026-12-17): the search stays exact |
-| E1 | Retrieval sweeps | Chunk size, chunking, retrieval mode, top_k, neighbors |
+| E1 | Retrieval sweeps | Chunk size, chunking, retrieval mode, top_k, neighbors. Closed 2026-12-18 after round 2: no default changed; topK 5 moves to E2, the rest to layer 12+ |
 | 6 | Questions | Answers with the small model. Must include the defences against prompt injection from document text (below), with tests |
 | 7 | Answer harness | Scorer, LLM judge, paired statistics |
-| E2 | Baseline answers | Judge agreement, Spanish |
+| E2 | Baseline answers | Judge agreement, Spanish; topK 5 against 3 as the one retrieval arm (decided 2026-12-18) |
 | 8 | Router | Big tier, cascade and rules |
 | E3 | Router thresholds | And the gpt-oss settings |
 | 9 | Fine token accounting | Section 5 |

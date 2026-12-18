@@ -1012,3 +1012,6 @@ Round 2 measures whether putting a fixed instruction before the question helps Q
 
 > [!NOTE]
 > **Decision (taken without asking: `--check` prints the mode on its second line):** `--check` prints `Retrieval mode: <mode>` right after its `Check:` line (2026-12-17, the implementer's choice; the owner can reverse it).
+
+> [!NOTE]
+> **Decision:** E1 is closed and the next loop is layer 6 (2026-12-18, the owner's decision on the analyst's proposal, after round 2). Round 2's document wording came out worse and its web_search wording showed no evidence of a gain, so the default stays `vector` and both instructed values stay allowed, measured. No default changes. topK 5 against 3 becomes the one retrieval arm of E2, judged on answers; reranking, hybrid search, paragraph-aware chunking and the neighbor window wait for layer 12+, and retrieval reopens with reranking first if retrieval failures are at least half of the wrong answerable answers in E2. The numbers are in `docs/experiments/2026-12-18-e1-query-instruction.md`.
