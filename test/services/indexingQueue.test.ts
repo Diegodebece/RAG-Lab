@@ -1,7 +1,8 @@
 import { after, afterEach, before, beforeEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { inspect } from "node:util";
 import request from "supertest";
-import { cutResponse, dropConnection, embeddings, fakeTokenCount, fakeVectorFor, holdRequest, httpError, jsonBody, malformedBody, modelList, startFakeOllama, waitForRequests } from "../doubles/fakeOllama.js";
+import { PAD_MARKER, cutResponse, dropConnection, embeddings, fakeTokenCount, fakeVectorFor, holdRequest, httpError, jsonBody, malformedBody, modelList, startFakeOllama, waitForRequests } from "../doubles/fakeOllama.js";
 import type { FakeOllamaHandler } from "../doubles/fakeOllama.js";
 
 // The indexing queue (layer 4): the rows of document_indexes are the queue, one worker builds one index at a time, and
@@ -509,6 +510,32 @@ describe("processQueuedIndexesService: when the build cannot succeed", () => {
             assert.equal(await statusOf(healthy.index.id), "ready", "the next index ran");
         });
     }
+
+    // An answer far above the limit on what Ollama may answer is the model server's fault, like any answer that is not what the API
+    // needs: it fails the index at once, with no retry and no probe of /api/tags, and neither the log nor the index says what it held.
+    it("fails at once with 'Indexing failed', with no retry and no probe, and logs nothing of the body, when Ollama answers a batch with a well-shaped answer of 2 MiB", { timeout: 30_000 }, async (t) => {
+        const logged = t.mock.method(console, "error", () => {});
+        const { index } = await seedBuild("oversized answer", 15);
+        fake.respond("/api/embed", embeddings({ padToBytes: 2 * 1024 * 1024 }));
+
+        await within(20_000, "the run", queue.processQueuedIndexesService());
+
+        const row = await readIndex(index.id);
+        assert.equal(row?.status, "failed");
+        assert.equal(row?.error, "Indexing failed");
+        assert.equal(row?.attempts, 0, "no attempt was counted: it was not retried");
+        assert.equal(row?.embeddedCount, 0, "nothing the answer held was stored");
+        assert.equal(embedRequests().length, 1, "the batch was sent once");
+        assert.equal(tagRequests().length, 0, "Ollama was not asked if it is up: it answered");
+        assert.ok(logged.mock.callCount() > 0, "it was logged");
+
+        for (const call of logged.mock.calls) {
+            assert.ok(!call.arguments.map((argument) => inspect(argument)).join(" ").includes(PAD_MARKER), "the log repeats nothing of the body");
+        }
+
+        assert.equal(events.find((event) => event.type === "failed" && event.indexId === index.id)?.error, "Indexing failed");
+        assert.ok(!JSON.stringify(events).includes(PAD_MARKER), "no event carries the body");
+    });
 
     it("fails an index whose model is outside today's caps, without any call to Ollama, and goes on with the next one", { timeout: 30_000 }, async () => {
         const stale = await seedBuild("stale model", 3, { embeddingModel: "old-model:1b", queuedAt: new Date(Date.now() - 60_000) });
