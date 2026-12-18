@@ -126,6 +126,9 @@ export interface RecordingServer {
     // when set, the answers to a search report "vector" as the retrieval mode of their configuration, whatever mode ran: a server that
     // does not run the mode that was asked for
     tamperWithSearchMode: boolean;
+    // when set, only the answers to the reference searches (those whose configuration is not the wide run's topK 30 and minScore 0) report
+    // "vector" as the retrieval mode: a server that ran the wide search as asked and then another mode
+    tamperWithReferenceSearchMode: boolean;
     close: () => Promise<void>;
 }
 
@@ -171,6 +174,18 @@ const reportVectorMode = (text: string): string => {
     return JSON.stringify(body);
 };
 
+// the wide search is the one that reports topK 30 and minScore 0; any other search is a reference search
+const reportVectorModeOnReference = (text: string): string => {
+    const body = JSON.parse(text) as { data?: { configuration?: { settings?: { retrievalMode?: string; topK?: number; minScore?: number } } } };
+    const settings = body.data?.configuration?.settings;
+
+    if (settings !== undefined && !(settings.topK === 30 && settings.minScore === 0)) {
+        settings.retrievalMode = "vector";
+    }
+
+    return JSON.stringify(body);
+};
+
 // A real HTTP server around the app, on a free port of this computer, that records what it is asked.
 export const startRecordingServer = async (app: RequestListener): Promise<RecordingServer> => {
     const requests: RecordedRequest[] = [];
@@ -182,6 +197,7 @@ export const startRecordingServer = async (app: RequestListener): Promise<Record
         tamperWithUploads: false,
         reportOnlyVectorMode: false,
         tamperWithSearchMode: false,
+        tamperWithReferenceSearchMode: false,
         close: () => new Promise<void>((resolve) => {
             server.closeAllConnections();
             server.close(() => resolve());
@@ -215,6 +231,8 @@ export const startRecordingServer = async (app: RequestListener): Promise<Record
 
         if (recording.tamperWithSearchMode && req.method === "POST" && /^\/v1\/documents\/[^/]+\/search$/.test(req.url ?? "")) {
             rewriteAnswer(res, reportVectorMode);
+        } else if (recording.tamperWithReferenceSearchMode && req.method === "POST" && /^\/v1\/documents\/[^/]+\/search$/.test(req.url ?? "")) {
+            rewriteAnswer(res, reportVectorModeOnReference);
         }
 
         app(req, res);

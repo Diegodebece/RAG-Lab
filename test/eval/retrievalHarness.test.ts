@@ -104,6 +104,7 @@ const resetWorld = async (): Promise<void> => {
     server.tamperWithUploads = false;
     server.reportOnlyVectorMode = false;
     server.tamperWithSearchMode = false;
+    server.tamperWithReferenceSearchMode = false;
     fake.requests.splice(0);
     fake.respond("/api/embed", keywordEmbeddings);
     fake.respond("/api/tags", modelList(INSTALLED_MODELS));
@@ -135,9 +136,10 @@ interface RunLine {
     questionId: string;
     answerable: boolean;
     chunkSize: number;
-    runId: string;
+    runId: string | null;
     kind: "wide" | "reference";
     status: string;
+    error: string | null;
     questionType: string | null;
     matches: { chunkIndex: number; score: number }[];
     rank: number | null;
@@ -861,13 +863,18 @@ describe("a retrieval mode the harness refuses before any request", () => {
         }
     }
 
-    it("lets a check with an allowed instructed mode print the same lines as a check without a mode, and send no request", { timeout: 30_000 }, async () => {
+    it("prints the retrieval mode of a check on the line right after the Check line, vector included, and the other lines do not change with the mode, and sends no request", { timeout: 30_000 }, async () => {
         const dataDirectory = await newDataFolder(TYPED_CASES);
         const plain: string[] = [];
 
         const without = await runRetrievalSweep(sweepOptions(dataDirectory, plain, { check: true }));
 
         assert.equal(without.exitCode, 0);
+        assert.match(plain[0], /^Check: /, "the first line is the Check line");
+        assert.equal(plain[1], "Retrieval mode: vector", `the mode is the line right after the Check line: ${plain.join("\n")}`);
+        assert.equal(plain.filter((line) => line.startsWith("Retrieval mode:")).length, 1, "the mode is printed once");
+
+        const rest = plain.filter((_line, index) => index !== 1);
 
         for (const mode of ["vector", DOCUMENT_MODE, "vector_query_instruction_web_search"]) {
             const lines: string[] = [];
@@ -876,7 +883,8 @@ describe("a retrieval mode the harness refuses before any request", () => {
 
             assert.equal(outcome.exitCode, 0, `${mode}: ${JSON.stringify(outcome)}`);
             assert.equal(outcome.folder, null);
-            assert.deepEqual(lines, plain, mode);
+            assert.equal(lines[1], `Retrieval mode: ${mode}`, `${mode}: ${lines.join("\n")}`);
+            assert.deepEqual(lines.filter((_line, index) => index !== 1), rest, `${mode}: every other line is the same as without the option`);
         }
 
         assert.deepEqual(server.requests, [], "no request reached the API");
@@ -914,9 +922,10 @@ describe("a retrieval mode the API does not offer, or does not run", () => {
         assert.equal(await countRows("runs"), 2);
     });
 
-    it("stops at the first search, with exit 1, when the API reports another retrieval mode than the one asked for, and says so in manifest.json", { timeout: 120_000 }, async () => {
+    it("stops at the first search, with exit 1, when the API reports another retrieval mode than the one asked for, keeps the run that showed it as the one failed line of runs.jsonl, and says so in manifest.json", { timeout: 120_000 }, async () => {
         const lines: string[] = [];
         server.tamperWithSearchMode = true;
+        const rowsBefore = await countRows("runs");
 
         const outcome = await runRetrievalSweep(sweepOptions(await newDataFolder(), lines, { sizes: [500], questionIds: ["q-alpha"], retrievalMode: DOCUMENT_MODE }));
 
@@ -933,6 +942,44 @@ describe("a retrieval mode the API does not offer, or does not run", () => {
         assert.equal(summary.aborted, manifest.aborted);
         assert.equal(manifest.retrievalMode, DOCUMENT_MODE, "the mode that was asked for");
         assert.ok(lines.some((line) => line.startsWith("Stopped before the end:")), lines.join("\n"));
+
+        // the API stored and counted the run that showed the mismatch, so it must be in runs.jsonl
+        const runLines = await readLines(String(outcome.folder));
+        const rows = await readRuns();
+
+        assert.equal(await countRows("runs"), rowsBefore + 1, "the API stored the one run it answered");
+        assert.equal(rows.length, 1);
+        assert.equal(runLines.length, 1, "the run is in runs.jsonl");
+        assert.equal(runLines[0].runId, rows[0].id, "the line carries the id the API gave to the run");
+        assert.equal(runLines[0].kind, "wide");
+        assert.match(String(runLines[0].error), /another retrieval mode/i);
+    });
+
+    it("keeps the finished wide line and adds the reference line with its run id and error when only the reference search reports another mode", { timeout: 120_000 }, async () => {
+        const lines: string[] = [];
+        server.tamperWithReferenceSearchMode = true;
+
+        const outcome = await runRetrievalSweep(sweepOptions(await newDataFolder(), lines, { sizes: [500], questionIds: ["q-alpha"], retrievalMode: DOCUMENT_MODE }));
+
+        assert.equal(outcome.exitCode, 1, JSON.stringify(outcome));
+        assert.ok(outcome.folder);
+        assert.match(String(outcome.message), /another retrieval mode/i);
+        assert.equal(server.requests.filter((request) => request.url.endsWith("/search")).length, 2, "the wide and the reference search were sent");
+
+        const runLines = await readLines(String(outcome.folder));
+        const rows = await readRuns();
+
+        assert.equal(rows.length, 2, "the API stored both runs");
+        assert.deepEqual(runLines.map((line) => line.kind), ["wide", "reference"], "both lines, the wide one first");
+        assert.deepEqual(runLines.map((line) => line.runId).sort(), rows.map((row) => row.id).sort(), "each line carries the id of a stored run");
+        assert.equal(runLines[0].error, null, "the wide search was fine");
+        assert.notEqual(runLines[0].status, "failed");
+        assert.match(String(runLines[1].error), /another retrieval mode/i);
+
+        const manifest = await readJson(path.join(String(outcome.folder), "manifest.json"));
+
+        assert.match(String(manifest.aborted), /another retrieval mode/i);
+        assert.equal(manifest.aborted, outcome.message);
     });
 });
 
