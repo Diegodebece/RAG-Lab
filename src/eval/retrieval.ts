@@ -4,7 +4,7 @@ import { SETTING_CAPS } from "../v1/config/configuration.config.js";
 import { describeError } from "../v1/utils/describeError.util.js";
 import { runRetrievalSweep } from "./retrievalHarness.js";
 
-// npm run eval:retrieval -- --set=<name> [--sizes=300,500] [--questions=q1,q2] [--repeat=1] [--check] [--build-timeout-minutes=60]
+// npm run eval:retrieval -- --set=<name> [--sizes=300,500] [--questions=q1,q2] [--repeat=1] [--retrieval-mode=vector] [--check] [--build-timeout-minutes=60]
 //
 // The entry point of the retrieval harness and the only file of src/eval/ with side effects: it loads .env, reads the arguments and
 // the environment, runs the sweep and sets the exit code (0 done, 1 refused or stopped, 2 done with failed questions). The harness
@@ -33,6 +33,7 @@ const run = async (): Promise<number> => {
             sizes: { type: "string" },
             questions: { type: "string" },
             repeat: { type: "string" },
+            "retrieval-mode": { type: "string" },
             check: { type: "boolean" },
             "build-timeout-minutes": { type: "string" }
         },
@@ -41,7 +42,7 @@ const run = async (): Promise<number> => {
     });
 
     if (values.set === undefined || values.set === "") {
-        console.error("Usage: npm run eval:retrieval -- --set=<name> [--sizes=300,500] [--questions=q1,q2] [--repeat=1] [--check] [--build-timeout-minutes=60]");
+        console.error("Usage: npm run eval:retrieval -- --set=<name> [--sizes=300,500] [--questions=q1,q2] [--repeat=1] [--retrieval-mode=vector] [--check] [--build-timeout-minutes=60]");
         return 1;
     }
 
@@ -73,6 +74,7 @@ const run = async (): Promise<number> => {
         setName: values.set,
         sizes,
         ...(questionIds === undefined ? {} : { questionIds }),
+        ...(values["retrieval-mode"] === undefined ? {} : { retrievalMode: values["retrieval-mode"] }),
         repeat: values.repeat === undefined ? 1 : wholeNumber(values.repeat, "The repeat count"),
         check,
         buildTimeoutMs: minutes * 60_000

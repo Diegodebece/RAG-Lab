@@ -4,10 +4,11 @@ import { getSecretKey } from "../config/auth.config.js";
 import { pool } from "../config/db.config.js";
 import { MIN_MODEL_CALL_MS } from "../config/limits.config.js";
 import { OLLAMA_TIMEOUT_MS } from "../config/ollama.config.js";
-import type { Fragment, RetrievalRun, RetrievalSettings, RunStatus, RunTimings } from "../types/runs.type.js";
+import type { Fragment, RetrievalRun, RunStatus, RunTimings } from "../types/runs.type.js";
 import { hashSnapshotText, toCanonicalJson, toRetrievalSnapshot } from "../utils/configurationSnapshot.util.js";
 import { isForeignKeyViolation } from "../utils/dbErrors.util.js";
 import { ModelTimeoutError } from "../utils/modelTimeoutError.util.js";
+import { toQueryText } from "../utils/queryText.util.js";
 import { RequestCancelledError } from "../utils/requestCancelledError.util.js";
 import type { SearchDocumentInput } from "../validators/runs.validator.js";
 import { resolveConfigurationService } from "./configuration.service.js";
@@ -19,15 +20,6 @@ import { findFragmentsService } from "./retrieval.service.js";
 
 // milliseconds with two decimals, the unit and precision the runs table and the response use
 const elapsedSince = (start: number): number => Math.round((performance.now() - start) * 100) / 100;
-
-// What is embedded for a retrieval mode. "vector" embeds the raw, trimmed question, with no instruction or prefix: RAG Web's
-// evaluated behavior. The switch has a case for every mode, so widening the enumeration without writing its case fails typecheck.
-const toQueryText = (mode: RetrievalSettings["retrievalMode"], question: string): string => {
-    switch (mode) {
-        case "vector":
-            return question;
-    }
-};
 
 // What names the key of the question hashes: a change to how they are made takes a new version here, so old and new hashes are
 // never taken for each other.
@@ -130,6 +122,8 @@ export const searchDocumentService = async (userId: string, documentId: string, 
     const configurationHash = hashSnapshotText(configurationText);
     const { settings } = snapshot;
     const index = await findReadyIndexService(userId, documentId, settings);
+    // The hash (and the character count stored below) are over the raw trimmed question, whatever the retrieval mode: the 1000-character
+    // limit applies to that question, and the column's CHECK on question_characters must never see the instructed text.
     const questionHash = hashQuestion(input.question);
 
     const ticket = await admitQuestionService(userId);
@@ -159,6 +153,8 @@ export const searchDocumentService = async (userId: string, documentId: string, 
             // an aborted signal sends nothing (the wrapper refuses before it calls fetch), and a question that was not sent is free
             call.requestSent = signal?.aborted !== true;
 
+            // the text embedded is the instructed question of the mode; promptTokens (stored as embedding_tokens) is Ollama's count of
+            // that text, instruction included
             const { embeddings, promptTokens } = await embedTextsService(settings.embeddingModel, [toQueryText(settings.retrievalMode, input.question)], {
                 timeoutMs: Math.min(timeLeft, OLLAMA_TIMEOUT_MS),
                 signal

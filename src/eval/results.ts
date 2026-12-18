@@ -110,6 +110,8 @@ export interface SweepCase {
 
 export interface Summary {
     sweepId: string;
+    // the retrieval mode every search of the sweep ran in
+    retrievalMode: string;
     sizes: Record<string, SizeSummary>;
     warnings: string[];
     aborted: string | null;
@@ -243,7 +245,7 @@ const showFailed = (failed: string[]): string => (failed.length === 0 ? "" : `, 
 // unanswerable ones the default searches that found nothing and the top-1 score), and then every warning. Numbers and ids only. The
 // line with the question counts of a size, and the line of a type, end with ", failed: <n>" when some of their questions failed.
 export const formatSummary = (summary: Summary): string[] => {
-    const lines: string[] = [`Sweep ${summary.sweepId}`];
+    const lines: string[] = [`Sweep ${summary.sweepId}`, `Retrieval mode: ${summary.retrievalMode}`];
 
     for (const [size, entry] of Object.entries(summary.sizes)) {
         lines.push(
