@@ -97,7 +97,7 @@ Web's `CHUNK_MAX_CHARS`). Defaults come from RAG Web (`rag.config.ts`, `ollama.c
 |---|---|---|---|
 | `chunkSize` | index | 1000 | 300, 500, 750, 1000, 2000 or 5000 |
 | `embeddingModel` | index | `qwen3-embedding:0.6b` | that model only |
-| `retrievalMode` | question | `vector` | `vector` only |
+| `retrievalMode` | question | `vector` | `vector`, `vector_query_instruction_document` or `vector_query_instruction_web_search` (changed on 2026-12-17) |
 | `topK` | question | 3 | 1 to 30 |
 | `minScore` | question | 0.3 | 0 to 1, 2 decimals |
 | `neighborWindow` | question | 1 | 1 or 2 |
@@ -112,8 +112,11 @@ Web's `CHUNK_MAX_CHARS`). Defaults come from RAG Web (`rag.config.ts`, `ollama.c
 - The default chunk size is 1000 (RAG Web's value; RAG1's 100-question run scored 75/100). 500 scored better in one
   RAG1 run, but E1 decides. Changing any default is an approval gate and goes through the experiment loop.
 - `maxTokens` 1024 is RAG Web's guard against runaway answers, not a value RAG1 evaluated.
-- A setting of a known enumeration widens in code without a new version (`retrievalMode` will gain
-  `vector_query_instruction` and `hybrid`). A setting of unknown shape arrives with its layer and a version bump:
+- A setting of a known enumeration widens in code without a new version. Changed on 2026-12-17: `retrievalMode` gained
+  the instructed modes as a family of values, each naming one fixed text (`vector_query_instruction_document` and
+  `vector_query_instruction_web_search`, section 6), with no version bump and no migration; `hybrid` is still to come.
+  The rule, clarified: adding a value to an `allowed` list widens a cap in code and keeps the version; narrowing a cap,
+  or removing or renaming a value, needs a new version and a migration. A setting of unknown shape arrives with its layer and a version bump:
   the big model, the router policy and thresholds, the gpt-oss thinking level, reranking, the hybrid weights, the
   chunking strategy and contextual headers. A setting is never accepted and ignored.
 - Not settings: `num_ctx` 8192, `seed` 42, `think: false`, the prompt texts, `format: "json"` and the 1024 embedding
@@ -168,6 +171,8 @@ Per question and per model call:
 
 Changed on 2026-11-27 (layer 5): the question's embedding tokens are stored in every run (`runs.embedding_tokens`, the `prompt_eval_count` of the embed call, an integer from 0 to 2147483647: a larger value is a malformed answer).
 
+Changed on 2026-12-17: `embedding_tokens` is Ollama's count of the text that was embedded, so in an instructed retrieval mode (section 6) it includes the instruction. The question's HMAC (`question_hash`), `question_characters` and the 1000-character limit stay over the raw trimmed question.
+
 Per document: embedding tokens of every chunk, per index (chunk size). Changed on 2026-11-27 (layer 4): the embedding tokens are built as one total per index (`embedding_tokens`, the sum of the `prompt_eval_count` of the stored batches, in `document_indexes`). Per-chunk counts come with layer 9's tokenizer.
 
 Ollama's `prompt_eval_count`, `eval_count` and the embed endpoint's count are the totals; the split comes from
@@ -186,7 +191,13 @@ Known facts:
 - Some failures were pure retrieval misses: the right chunk was 15 to 20 chunks away from what cosine similarity
   returned, so neighbors could not recover it.
 - RAG Web embeds the raw question; Qwen3-Embedding is trained with a query instruction
-  (`Instruct: <task>\nQuery: <question>`), reported to help by 1–5%, with no re-indexing.
+  (`Instruct: <task>\nQuery:<question>`), reported to help by 1–5%, with no re-indexing. Changed on 2026-12-17: this
+  line wrote a space after `Query:`. The format is the one of the query helper in the Qwen3-Embedding model card: one
+  space after `Instruct:` and none after `Query:`. The card's TEI curl example writes a space; the helper is what was
+  chosen. Built as two retrieval modes (section 4), each with one fixed task text: for a question about a document,
+  "Given a question about a document, retrieve the passages of the document that answer the question", and for a web
+  search, "Given a web search query, retrieve relevant passages that answer the query" (the card's own example). The
+  documents are not re-indexed and get no prefix.
 - RAG Web's chunker collapses all whitespace, so paragraph boundaries are lost. Layer 4 keeps RAG Web's `chunkText` as it is (whole words, whitespace collapsed, no overlap), so no evaluated value changed, but the stored document text keeps its line breaks (cleaned to NFC and `\n`), so E1 can build paragraph- and sentence-aware indexes from it later without uploading again. Chunk offsets and a `chunker` column for such indexes are for E1.
 
 To measure, retrieval first (cheap, embeddings only), then full answers on the best candidates:
@@ -237,6 +248,25 @@ Changed on 2026-12-11 (question types, approved by the owner with the plan): a c
 - **Charts.** The shape is meant for the playground analytics of layer 10 to read directly; no chart is built now.
 
 Decided on 2026-12-12 (E1 round 1, by the owner): the lab notebook (`docs/experiments/`, one entry per experiment and `leaderboard.md`) names the English sets by their file names, as this document does, and the Spanish sets only by neutral aliases (`es-multi`, 266 cases in 6 documents; `es-single`, 45 cases in 1 document). The mapping lives only in `RAG_LAB_DATA_DIR\eval\set-aliases.json`. Question ids of the Spanish sets stay out of the notebook too, because they name their documents. Found in the same round: the harness's upload step does not wait out a 409 from `MAX_ACTIVE_INDEX_BUILDS_PER_USER` (default 1) and its preflight does not check that cap, so a sweep that uploads two or more new documents stops at the second upload; until the harness is fixed, the owner raises that cap with the others.
+
+Changed on 2026-12-17 (E1 round 2, the query instruction, approved by the owner with the plan): the harness gains `--retrieval-mode=<value>` (option `retrievalMode`, default `vector`).
+
+- **The flag.** Validated against the caps before any request, `--check` included. It is always sent in the overrides of both the wide and the reference search, so a change of the account's default never changes what a sweep measures.
+- **Preflight.** It reads `GET /v1/configuration` and requires the mode in the API's allowed list; otherwise it stops before any upload, build or search.
+- **Mode mismatch.** Each search must report the requested mode. On a mismatch the line of that search (with the server's `runId` and an error saying the API ran another retrieval mode) is written to `runs.jsonl`, after any finished wide line; the sweep then stops with exit 1 and `manifest.aborted`. After a mismatch at the wide search, the reference search is not sent.
+- **Results.** The folder gets the suffix `-<mode>` only when the mode is not `vector`; a set name could itself end like a suffix, and `manifest.json` and `summary.json` tell the cases apart. `manifest.json` gains `retrievalMode` right after `repeat`, `summary.json` gains it right after `sweepId`. The printed summary has `Retrieval mode: <mode>` right after the `Sweep` line, and `--check` prints it right after its `Check:` line.
+- **Known limits (audit findings, accepted).** A question can carry its own `Instruct:` and `Query:` lines, so a stored mode does not prove which text was embedded; this affects only the caller's own search, and the harness's questions come from the operator. The harness checks only the mode the server reports, not the text it embedded; every line records tokens, so a check that instructed token counts are higher is possible from `runs.jsonl`.
+
+E1 round 2, decided on 2026-12-17 before the sweep:
+
+- **Run plan, per set.** The same-day `vector` control, then the document arm, then the web_search arm, at `--sizes=1000`, back to back. `es-single` runs first as a smoke test.
+- **Primary.** The pooled paired difference in hit@3 at size 1000, arm minus the same-day control, from the wide run. Each question counts once, with a bootstrap stratified by set: 10,000 resamples, seed 42, percentile intervals. The Bonferroni-adjusted interval for the two arms (1.25th to 98.75th percentile) must lie entirely above 0.
+- **No set significantly worse.** No per-set 95% interval for hit@3 lies entirely below 0.
+- **Guardrails.** No pooled 95% interval lies entirely below 0 for hit@1, hit@10, full@3, ctx@3,w1, or context recall at the default configuration (minScore 0.3).
+- **Outcomes.** Candidate, no evidence of a gain, worse, or mixed. If both arms are candidates, the larger pooled mean wins, unless the pooled 95% interval of the document arm against the web_search arm includes 0; then the owner chooses.
+- **Descriptive only.** The score shift against minScore 0.3 (the paired top-1 score difference for answerable and unanswerable cases, the `noMatch` split, the cases lost to minScore), the numbers per type, tokens and latency. minScore is not retuned here.
+- **A default.** Making a wording the default is a separate approval.
+- **Procedure.** The orchestrator derives the paired comparison from `runs.jsonl`, as in round 1, with these checks: the marginal hit@3 per set equals `summary.json`; the index ids at size 1000 are the same across the sweeps and round 1; the control's configuration hashes equal round 1's. The tested statistics come in layer 7.
 
 ## 8. Agent team
 
@@ -459,7 +489,14 @@ The skills were copied from RAG Web unchanged, except for these changes:
   rule that no log takes an error object (checked by a scan), and the rules of `src/eval/`;
 - with the question types (2026-12-11) the structure skill's `src/eval/` rule gained: a label from private data that
   reaches results comes from a closed list in the code, and the loader refuses any other value naming the case and
-  never echoing the value.
+  never echoing the value;
+- with the query instruction (2026-12-17) the service skill gained: an allowed value that names a prompt maps to one
+  fixed text in a util, never comes from the client and is pinned by a literal test; a new wording is a new value; the
+  HMAC and length checks are over the user's raw text; documents never get the query instruction; adding an allowed
+  value keeps the configuration version, while narrowing needs a version and a migration. The structure skill's
+  `src/eval/` rule gained: a sweep's arm comes from the closed list of the caps, is sent explicitly, checked in the
+  preflight and against every reported configuration, recorded in the manifest and the summary and added to the
+  folder name, and a mismatch keeps the run that showed it as a failed line before stopping.
 
 `CLAUDE.md` is RAG Web's standards with a RAG Lab section on top: the loops, the approval gates, GitHub, private
 data and the hooks.
