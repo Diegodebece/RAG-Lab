@@ -6,7 +6,7 @@ The experiment loop of E1 round 2, retrieval only, with no code change. The code
 - arm A, `vector_query_instruction_document`;
 - arm B, `vector_query_instruction_web_search`.
 
-es-single ran first, as a smoke test. The decision rule was fixed in `docs/design.md` section 7 before the sweep. Under it, arm A is **worse**: pooled hit@3 -0.055, Bonferroni interval [-0.086, -0.024]. Arm B shows **no evidence of a gain**: -0.014 [-0.039, 0.010]. The default stays `vector`. The lab notebook has the entry and the leaderboard rows. The analyst proposes closing E1 and moving to layer 6, with topK 5 as the one retrieval arm of E2. That proposal waits for the owner.
+es-single ran first, as a smoke test. The decision rule was fixed in `docs/design.md` section 7 before the sweep. Under it, arm A is **worse**: pooled hit@3 -0.055, Bonferroni interval [-0.086, -0.024]. Arm B shows **no evidence of a gain**: -0.014 [-0.039, 0.010]. The default stays `vector`. The lab notebook has the entry and the leaderboard rows. The analyst proposes closing E1 and moving to layer 6, with topK 5 as the one retrieval arm of E2. The owner approved it on 2026-12-18.
 
 Before the sweeps, the owner merged PR #14 (`feature/e1-decisions`). The orchestrator first merged `main` into that branch and resolved its two conflicts.
 
