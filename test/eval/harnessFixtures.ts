@@ -156,9 +156,13 @@ export interface RecordingServer {
     // when set, the server answers every POST /v1/documents itself, with this status and the body { message }, and the app never sees
     // the upload: an API that refuses an upload for a reason of its own
     refuseUploads: { status: number; message: string } | null;
-    // when set, the server answers every GET /v1/documents after the first one (the preflight's) itself, with this status and the body
-    // { message }: an API that stops listing the documents in the middle of a sweep
-    refuseLaterDocumentLists: { status: number; message: string } | null;
+    // when set, the server answers every GET /v1/documents after the first `after` ones (1 when not given: only the preflight's list is
+    // answered by the app) itself, with this status and the body { message }: an API that stops listing the documents in the middle of
+    // a sweep
+    refuseLaterDocumentLists: { status: number; message: string; after?: number } | null;
+    // when set, the data.indexes.maxActivePerUser of the answer to GET /v1/configuration is replaced by this value: an API that reports
+    // a cap this harness cannot work with
+    reportMaxActivePerUser: number | null;
     // called for each request as it arrives, after it is in `requests` and before the app sees it: a test uses it to release
     // something it holds when the harness has made a number of requests
     onRequest: ((request: RecordedRequest) => void) | null;
@@ -200,6 +204,16 @@ const onlyVectorMode = (text: string): string => {
     return JSON.stringify(body);
 };
 
+const withMaxActivePerUser = (value: number) => (text: string): string => {
+    const body = JSON.parse(text) as { data?: { indexes?: { maxActivePerUser?: number } } };
+
+    if (body.data?.indexes !== undefined) {
+        body.data.indexes.maxActivePerUser = value;
+    }
+
+    return JSON.stringify(body);
+};
+
 const reportVectorMode = (text: string): string => {
     const body = JSON.parse(text) as { data?: { configuration?: { settings?: { retrievalMode?: string } } } };
 
@@ -236,6 +250,7 @@ export const startRecordingServer = async (app: RequestListener): Promise<Record
         tamperWithReferenceSearchMode: false,
         refuseUploads: null,
         refuseLaterDocumentLists: null,
+        reportMaxActivePerUser: null,
         onRequest: null,
         close: () => new Promise<void>((resolve) => {
             server.closeAllConnections();
@@ -262,7 +277,7 @@ export const startRecordingServer = async (app: RequestListener): Promise<Record
             return;
         }
 
-        if (recording.refuseLaterDocumentLists !== null && isDocumentList(req.method, req.url) && requests.filter((request) => isDocumentList(request.method, request.url)).length > 1) {
+        if (recording.refuseLaterDocumentLists !== null && isDocumentList(req.method, req.url) && requests.filter((request) => isDocumentList(request.method, request.url)).length > (recording.refuseLaterDocumentLists.after ?? 1)) {
             refuse(req, res, recording.refuseLaterDocumentLists);
             return;
         }
@@ -287,6 +302,10 @@ export const startRecordingServer = async (app: RequestListener): Promise<Record
 
         if (recording.reportOnlyVectorMode && req.method === "GET" && req.url === "/v1/configuration") {
             rewriteAnswer(res, onlyVectorMode);
+        }
+
+        if (recording.reportMaxActivePerUser !== null && req.method === "GET" && req.url === "/v1/configuration") {
+            rewriteAnswer(res, withMaxActivePerUser(recording.reportMaxActivePerUser));
         }
 
         if (recording.tamperWithSearchMode && req.method === "POST" && /^\/v1\/documents\/[^/]+\/search$/.test(req.url ?? "")) {

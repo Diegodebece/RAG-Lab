@@ -108,6 +108,7 @@ const resetWorld = async (): Promise<void> => {
     server.tamperWithReferenceSearchMode = false;
     server.refuseUploads = null;
     server.refuseLaterDocumentLists = null;
+    server.reportMaxActivePerUser = null;
     server.onRequest = null;
     fake.requests.splice(0);
     fake.respond("/api/embed", keywordEmbeddings);
@@ -1139,7 +1140,14 @@ describe("a sweep of a set with question types, at chunk size 300", () => {
 //     200 stops the sweep too, before the upload
 //   it prints one line the first time an upload has to wait, naming the document (by its name) and the cap; nothing for an upload that
 //     did not wait
-//   the body of an upload is sent once, and any answer but 202 stops the sweep at once with the server's message: no sleep, no new try
+//   the count is worded "<n> builds of the account are in progress", and "1 build of the account is in progress" for one, in the line
+//     printed when an upload waits and in the message at the deadline
+//   an upload that the API answers with a 503 (the shared queue is full, or the database is down) is sent again by the API client, three
+//     times, after 2, 5 and 10 seconds (its own sleep, which is options.sleep), and the sweep stops with the server's message when the
+//     fourth answer is a 503 too (decision D6); any other answer but 202 stops the sweep at once with the server's message: the body
+//     is sent once, no sleep, no new try
+//   the cap the preflight read (data.indexes.maxActivePerUser) must be a whole number of at least 1: another value (0, 1.5) stops the
+//     sweep in the preflight, naming the cap, before anything is uploaded and without any wait
 // Only Ollama is faked: the app, the queue and the worker are the real ones.
 
 const CAP = "MAX_ACTIVE_INDEX_BUILDS_PER_USER";
@@ -1282,6 +1290,8 @@ describe("a sweep that uploads documents while the account may have one build at
         assert.equal(waiting.length, 1, lines.join("\n"));
         assert.ok(waiting[0].includes(second), waiting[0]);
         assert.ok(!waiting[0].includes(first), waiting[0]);
+        assert.ok(waiting[0].includes("1 build of the account is in progress"), `the count of one is worded in the singular: ${waiting[0]}`);
+        assert.ok(!waiting[0].includes("1 builds"), waiting[0]);
 
         const everything = await everythingWritten(String(outcome.folder), lines);
 
@@ -1319,6 +1329,7 @@ describe("a sweep that uploads documents while the account may have one build at
             assert.ok(built?.finishedAt !== null && rows[0].created_at.getTime() >= (built?.finishedAt as Date).getTime(), "the document was uploaded after the earlier build finished");
             assert.equal(lines.filter((line) => line.includes(CAP)).length, 1, lines.join("\n"));
             assert.ok(lines.filter((line) => line.includes(CAP))[0].includes(DOCUMENT_NAME));
+            assert.ok(lines.filter((line) => line.includes(CAP))[0].includes("1 build of the account is in progress"), `the count of one is worded in the singular: ${lines.join("\n")}`);
         } finally {
             await deleteDocumentsAndRestartWorker();
         }
@@ -1332,13 +1343,14 @@ describe("a sweep that uploads documents while the account may have one build at
         await queue.stopIndexingWorkerService();
 
         try {
-            const outcome = await runRetrievalSweep(sweepOptions(await newDataFolder(BOTH_CASES, TWO_DOCUMENTS), lines, { sizes: [500], buildTimeoutMs: 300, sleep }));
+            const outcome = await runRetrievalSweep(sweepOptions(await newDataFolder(BOTH_CASES, TWO_DOCUMENTS), lines, { sizes: [500], buildTimeoutMs: 2000, sleep }));
             const message = String(outcome.message);
 
             assert.equal(outcome.exitCode, 1, JSON.stringify(outcome));
             assert.ok(message.includes(CAP), message);
             assert.match(message, /build timeout/i);
-            assert.match(message, /\b1\b/, "the count of builds in progress");
+            assert.ok(message.includes("1 build of the account is in progress"), `the count of builds in progress, in the singular: ${message}`);
+            assert.ok(!message.includes("1 builds"), message);
 
             // the one that was not uploaded is the one that waited, and its file name is in the message
             const stored = (await ownerPool.query<{ filename: string }>("SELECT filename FROM documents")).rows.map((row) => row.filename);
@@ -1370,7 +1382,7 @@ describe("a sweep that uploads documents while the account may have one build at
         }
     });
 
-    it("stops before the upload, naming the answer, when the list of documents is refused while it waits for room", { timeout: 60_000 }, async () => {
+    it("stops before the upload, naming the answer, when the first list of documents of the wait is refused (no sleep yet)", { timeout: 60_000 }, async () => {
         const lines: string[] = [];
         const { calls, sleep } = spySleep();
         server.refuseLaterDocumentLists = { status: 500, message: "The invented list failed" };
@@ -1386,6 +1398,57 @@ describe("a sweep that uploads documents while the account may have one build at
         assert.deepEqual(calls, [], "a refused list is not waited out");
     });
 
+    it("stops before the upload, naming the answer, when the list of documents is refused after the harness has already slept once while it waits for a build to end", { timeout: 60_000 }, async () => {
+        const lines: string[] = [];
+        const { calls, sleep } = spySleep();
+
+        // the worker does not run: the earlier document's index stays queued, so the harness has to wait; the preflight's list and the
+        // first list of the wait are answered, and every list after those two is refused
+        await queue.stopIndexingWorkerService();
+        server.refuseLaterDocumentLists = { status: 500, message: "The invented list failed", after: 2 };
+
+        try {
+            await seedDocumentWithIndex(await harnessUserId(), { filename: "earlier.txt", text: "An invented earlier note about a lamp." }, { status: "queued" });
+
+            const outcome = await runRetrievalSweep(sweepOptions(await newDataFolder(), lines, { sizes: [500], questionIds: ["q-alpha"], buildTimeoutMs: 30_000, sleep }));
+
+            assert.equal(outcome.exitCode, 1, JSON.stringify(outcome));
+            assert.ok(String(outcome.message).includes("500"), `the status of the refused list is in the message: ${String(outcome.message)}`);
+            assert.ok(calls.length >= 1, "the harness slept at least once before the list was refused");
+            assert.equal(server.requests.filter(isDocumentList).length, 3, "the preflight's list, the list of the wait that answered, and the one that was refused");
+            assert.equal(uploads().length, 0, "nothing was uploaded without knowing whether there was room");
+            assert.equal(await countRows("documents"), 1, "only the earlier document is stored");
+            assert.equal(server.requests.filter((request) => request.url.includes("/indexes")).length, 0);
+            assert.equal(server.requests.filter((request) => request.url.endsWith("/search")).length, 0);
+        } finally {
+            await deleteDocumentsAndRestartWorker();
+        }
+    });
+
+    it("words the count of builds in progress in the plural when the account has two", { timeout: 60_000 }, async () => {
+        const lines: string[] = [];
+        const { sleep } = spySleep();
+
+        await queue.stopIndexingWorkerService();
+
+        try {
+            const userId = await harnessUserId();
+
+            await seedDocumentWithIndex(userId, { filename: "earlier-a.txt", text: "An invented earlier note about a lamp." }, { status: "queued" });
+            await seedDocumentWithIndex(userId, { filename: "earlier-b.txt", text: "Another invented earlier note about a kettle." }, { status: "queued" });
+
+            const outcome = await runRetrievalSweep(sweepOptions(await newDataFolder(), lines, { sizes: [500], questionIds: ["q-alpha"], buildTimeoutMs: 2000, sleep }));
+            const message = String(outcome.message);
+
+            assert.equal(outcome.exitCode, 1, JSON.stringify(outcome));
+            assert.ok(message.includes("2 builds of the account are in progress"), message);
+            assert.ok(lines.some((line) => line.includes("2 builds of the account are in progress")), lines.join("\n"));
+            assert.equal(uploads().length, 0);
+        } finally {
+            await deleteDocumentsAndRestartWorker();
+        }
+    });
+
     it("prints no line about waiting for an upload that did not have to wait", { timeout: 120_000 }, async () => {
         const lines: string[] = [];
 
@@ -1397,9 +1460,9 @@ describe("a sweep that uploads documents while the account may have one build at
     });
 });
 
-// The API's own refusals of an upload are final: the harness sends the body once and stops with the server's message. The server here
-// is the recording one, answering the upload itself. The account has room in every one of them (it has no build and no document), so
-// the harness has nothing to wait for and does not sleep.
+// The API's own refusals of an upload are final, but for a 503 (decision D6, the last test of this section): the harness sends the body
+// once and stops with the server's message. The server here is the recording one, answering the upload itself. The account has room in
+// every one of them (it has no build and no document), so the harness has nothing to wait for and does not sleep.
 describe("an upload the API refuses", () => {
     beforeEach(resetWorld);
 
@@ -1425,6 +1488,56 @@ describe("an upload the API refuses", () => {
             assert.equal(server.requests.filter((request) => request.url.endsWith("/search")).length, 0, "nothing was searched");
             assert.equal(await countRows("documents"), 0);
             assert.ok(!lines.some((line) => line.includes(CAP)), "an upload that did not wait prints no line about waiting");
+        });
+    }
+
+    // Decision D6: a 503 is the API saying it is busy (the queue it shares is full, or the database is down), which may pass, so the
+    // API client sends the same request again three times, after 2, 5 and 10 seconds, and the sweep stops when the fourth answer is a 503 too.
+    it("sends the body of an upload four times when the API answers 503 each time, waiting 2, 5 and 10 seconds between them, then stops with the server's message", { timeout: 60_000 }, async () => {
+        const lines: string[] = [];
+        const calls: number[] = [];
+        // the waits are recorded and not waited: this test is about how many times and after how long, not about the clock
+        const sleep = async (milliseconds: number): Promise<void> => {
+            calls.push(milliseconds);
+        };
+        const message = "The indexing queue is full";
+        server.refuseUploads = { status: 503, message };
+
+        const outcome = await runRetrievalSweep(sweepOptions(await newDataFolder(), lines, { sizes: [500], questionIds: ["q-alpha"], sleep }));
+
+        assert.equal(outcome.exitCode, 1, JSON.stringify(outcome));
+        assert.ok(String(outcome.message).includes(message), `the server's message is in it: ${String(outcome.message)}`);
+        assert.deepEqual(uploads().map((request) => request.status), [503, 503, 503, 503], "the first try and three more");
+        assert.deepEqual(calls, [2000, 5000, 10_000], "the waits of the API client between the tries");
+        assert.equal(server.requests.filter((request) => request.url.includes("/indexes")).length, 0, "no index was asked for");
+        assert.equal(server.requests.filter((request) => request.url.endsWith("/search")).length, 0, "nothing was searched");
+        assert.equal(await countRows("documents"), 0);
+    });
+});
+
+// The cap the preflight reads from GET /v1/configuration is the number the harness waits for room against: one that is not a whole number
+// of at least 1 can never be waited for (0) or means nothing (1.5), so the sweep stops in the preflight, naming the cap, before it uploads
+// anything or waits for anything. buildTimeoutMs is short so that a harness that waits anyway ends quickly.
+describe("a cap on builds in progress that the harness cannot work with", () => {
+    beforeEach(resetWorld);
+
+    for (const reported of [0, 1.5]) {
+        it(`stops in the preflight, naming the cap, with no upload, no wait and no build timeout, when the API reports ${reported}`, { timeout: 120_000 }, async () => {
+            const lines: string[] = [];
+            const { calls, sleep } = spySleep();
+            server.reportMaxActivePerUser = reported;
+
+            const outcome = await runRetrievalSweep(sweepOptions(await newDataFolder(), lines, { sizes: [500], questionIds: ["q-alpha"], buildTimeoutMs: 300, sleep }));
+            const message = String(outcome.message);
+
+            assert.equal(outcome.exitCode, 1, JSON.stringify(outcome));
+            assert.match(message, /maxActivePerUser|MAX_ACTIVE_INDEX_BUILDS_PER_USER/, `the message names the cap: ${message}`);
+            assert.ok(!/build timeout/i.test(message), `the sweep did not wait until the build timeout: ${message}`);
+            assert.equal(uploads().length, 0, "nothing was uploaded");
+            assert.deepEqual(calls, [], "no wait");
+            assert.equal(await countRows("documents"), 0);
+            assert.equal(server.requests.filter((request) => request.url.includes("/indexes")).length, 0);
+            assert.equal(server.requests.filter((request) => request.url.endsWith("/search")).length, 0);
         });
     }
 });
