@@ -38,7 +38,9 @@ The per-call records (`calls.jsonl`) and gzip copies of the transcripts are kept
 | #7 `feature/configuration` | 2026-11-26 21:58 | 482 | 606,775 | 68,002,425 | USD 27.75 | 29 % |
 | #8 `feature/documents` | 2026-11-27 14:10 | 554 | 856,177 | 100,837,812 | USD 33.79 | 20 % |
 | #9 `feature/retrieval` | 2026-11-27 19:08 | 687 | 929,947 | 140,125,297 | USD 41.28 | 17 % |
-| #11 `feature/public-demo-note` | 2026-12-11 20:30 | 335 | 413,871 | 67,731,706 | USD 24.01 (incomplete) | 100 % |
-| #10 `feature/eval-question-types` | 2026-12-11 22:01 | 232 | 236,594 | 22,534,639 | USD 12.18 | 40 % |
-| `feature/e1-retrieval-sweeps` | 2026-12-12 05:17 | 108 | 112,410 | 14,126,331 | USD 6.18 | 61 % |
+| #11 `feature/public-demo-note` | 2026-12-11 20:30 | 59 | 49,991 | 14,373,922 | USD 7.70 | 100 % |
+| #10 `feature/eval-question-types` | 2026-12-11 22:01 | 253 | 248,151 | 24,536,115 | USD 13.43 | 46 % |
+| #12 `feature/e1-retrieval-sweeps` | 2026-12-12 05:17 | 117 | 121,426 | 16,066,458 | USD 8.48 | 72 % |
+| `feature/e1-decisions` | 2026-12-18 00:53 | 32 | 19,186 | 6,639,415 | USD 2.52 | 100 % |
+| `feature/e1-query-instruction` | 2026-12-18 01:00 | 364 | 271,699 | 38,210,372 | USD 14.67 | 19 % |
 <!-- usage-summary:end -->
