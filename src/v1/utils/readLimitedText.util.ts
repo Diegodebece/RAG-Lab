@@ -6,7 +6,14 @@
 // not UTF-8 become U+FFFD, which is what response.json() and response.text() do. A limit that falls in the middle of a
 // character gives U+FFFD for that half. An error of the stream (a connection cut, an abort) is not caught here: it reaches
 // the caller as it is, so the caller can tell a cut from an abort.
+//
+// A maxBytes that is not a count of bytes (negative, fractional, NaN, Infinity or beyond the safe integers) is a bug of the
+// caller, and is refused with a RangeError before anything is read, a missing body included. 0 is a count: it reads nothing.
 export const readLimitedText = async (body: ReadableStream<Uint8Array> | null, maxBytes: number): Promise<{ text: string; overLimit: boolean }> => {
+    if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) {
+        throw new RangeError("maxBytes must be a non-negative safe integer");
+    }
+
     if (body === null) {
         return { text: "", overLimit: false };
     }

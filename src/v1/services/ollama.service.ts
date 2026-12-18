@@ -29,15 +29,26 @@ interface OllamaRequest {
     body?: unknown;
 }
 
-// The text of an error answer to a GET shown in the message: 200 characters, read from at most 800 bytes (4 bytes is the most
-// a character takes in UTF-8)
+// The text of an error answer to a GET shown in the message: 200 characters, read from at most 800 bytes. slice(0, 200) counts
+// UTF-16 code units, and a unit takes at most 3 bytes in UTF-8 (a character of 4 bytes is 2 units), so 600 bytes would be
+// enough for 200 units and 800 leaves room.
 const ERROR_DETAIL_MAX_CHARACTERS = 200;
 const ERROR_BODY_MAX_BYTES = 4 * ERROR_DETAIL_MAX_CHARACTERS;
 
 // The same message for a declared length over the limit and for a body cut at it; it never has text of the body
 const OVER_LIMIT_MESSAGE = `Ollama answered with a body larger than ${MAX_OLLAMA_ANSWER_BYTES} bytes`;
 
-const isModelList =(value: unknown): value is { models: { name: string }[] } =>
+// Lets go of a body that is not read to its end. A body that fails to close changes nothing about the answer, which is already
+// known, so the failure is ignored.
+const cancelBody = async (body: ReadableStream<Uint8Array> | null): Promise<void> => {
+    try {
+        await body?.cancel();
+    } catch {
+        // the answer is already decided: a connection that does not close cleanly is not a reason to change it
+    }
+};
+
+const isModelList = (value: unknown): value is { models: { name: string }[] } =>
     typeof value === "object" && value !== null
     && "models" in value && Array.isArray(value.models)
     && value.models.every((model: unknown) => typeof model === "object" && model !== null && "name" in model && typeof model.name === "string");
@@ -79,16 +90,17 @@ const requestOllama = async ({ method, path, body }: OllamaRequest, { timeoutMs,
             }
 
             // the body is not read, and the connection is let go
-            await response.body?.cancel().catch(() => undefined);
+            await cancelBody(response.body);
             throw new Error(`Ollama answered HTTP ${response.status}`);
         }
 
         // a declared length over the limit is refused before a byte is read (a length that is not plain digits is ignored, and
-        // the stream below is cut at the limit all the same)
+        // the stream below is cut at the limit all the same). With a Content-Encoding the header is the compressed size, so this
+        // is only an early refusal: the real guard is the count of the stream below, which is over decompressed bytes.
         const declaredLength = response.headers.get("Content-Length");
 
         if (declaredLength !== null && /^\d+$/.test(declaredLength) && Number(declaredLength) > MAX_OLLAMA_ANSWER_BYTES) {
-            await response.body?.cancel().catch(() => undefined);
+            await cancelBody(response.body);
             throw new MalformedModelAnswerError(OVER_LIMIT_MESSAGE);
         }
 
@@ -103,12 +115,12 @@ const requestOllama = async ({ method, path, body }: OllamaRequest, { timeoutMs,
 
             return parsed;
         } catch (error) {
-            // a read cut short by the timeout or the caller is handled below
-            if (signal?.aborted || timeout.aborted) {
-                throw error;
-            }
-
-            // an answer that is too large is wrong, not a connection that failed: retrying it would only repeat it
+            // These two come first, before the abort and timeout check. The answer was already read to the point where it is
+            // known to be wrong (over the limit, or whole and not JSON), and a timeout or an abort that arrives afterwards (while
+            // the body is being cancelled, say) must not turn it into a 504 or a cancel. An abort or timeout during the read
+            // makes read() reject, so it never yields overLimit or a cut text that parses as a SyntaxError: this order cannot
+            // hide one.
+            // An answer that is too large is wrong, not a connection that failed: retrying it would only repeat it.
             if (error instanceof MalformedModelAnswerError) {
                 throw error;
             }
@@ -119,9 +131,19 @@ const requestOllama = async ({ method, path, body }: OllamaRequest, { timeoutMs,
                 throw new MalformedModelAnswerError("Ollama answered with a body that is not JSON");
             }
 
+            // a read cut short by the timeout or the caller is handled below
+            if (signal?.aborted || timeout.aborted) {
+                throw error;
+            }
+
             throw new ModelUnavailableError();
         }
     } catch (error) {
+        // an answer already found wrong stays so, even if the timeout or the caller's abort came while it was being let go
+        if (error instanceof MalformedModelAnswerError) {
+            throw error;
+        }
+
         if (signal?.aborted) {
             throw new RequestCancelledError();
         }
