@@ -467,6 +467,8 @@ describe("a sweep at chunk sizes 300 and 500", () => {
         const byId = new Map(rows.map((row) => [row.id, row]));
 
         for (const line of runLines) {
+            assert.ok(line.runId, "every line of a finished sweep carries the id of its run");
+
             const settings = (byId.get(line.runId)?.configuration.settings ?? {}) as Record<string, unknown>;
 
             assert.equal(settings.chunkSize, line.chunkSize, "the size of the line is the size the run used");
@@ -747,6 +749,8 @@ describe("a sweep in an instructed retrieval mode, a minute after one in vector 
             assert.ok(lines.length > 0);
 
             for (const line of lines) {
+                assert.ok(line.runId, `${line.questionId} (${line.kind}) carries the id of its run`);
+
                 const settings = (byId.get(line.runId)?.configuration.settings ?? {}) as Record<string, unknown>;
 
                 assert.equal(settings.retrievalMode, mode, `${line.questionId} (${line.kind})`);
