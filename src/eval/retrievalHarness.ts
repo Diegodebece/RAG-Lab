@@ -102,6 +102,8 @@ const stop = (message: string): never => {
     throw new SweepStop(message);
 };
 
+const MODE_MISMATCH_MESSAGE = "The API reported another retrieval mode than the one the sweep asked for, so its runs would not measure that mode";
+
 const round2 = (value: number): number => Math.round(value * 100) / 100;
 
 // ---- reading what the API answers: nothing is trusted to have a shape ----
@@ -309,6 +311,7 @@ const printCheck = (prepared: Prepared, output: (line: string) => void): void =>
     const answerable = prepared.cases.filter((entry) => entry.item.answerable).length;
 
     output(`Check: ${prepared.cases.length} cases (${answerable} answerable), ${prepared.documents.size} documents, sizes ${prepared.sizes.join(", ")}`);
+    output(`Retrieval mode: ${prepared.retrievalMode}`);
 
     const typeCounts = countQuestionTypes(prepared.cases.map((entry) => entry.item));
 
@@ -707,7 +710,7 @@ const search = async (
     repeat: number,
     kind: "wide" | "reference",
     warmup: boolean
-): Promise<{ line: RunLine; parsed: ParsedSearch | null }> => {
+): Promise<{ line: RunLine; parsed: ParsedSearch | null; modeMismatch: boolean }> => {
     // the mode is always sent, vector included, so a change of the default of the account never changes what a sweep measures
     const retrievalMode = context.prepared.retrievalMode;
     const overrides = kind === "wide" ? { chunkSize: size, retrievalMode, topK: WIDE_TOP_K, minScore: WIDE_MIN_SCORE } : { chunkSize: size, retrievalMode };
@@ -737,13 +740,30 @@ const search = async (
 
         return {
             parsed: null,
+            modeMismatch: false,
             line: { ...base, runId: null, configurationHash: null, status: "failed", httpStatus: response.status, error, matches: [], rank: null, tokens: null, timings: null }
         };
     }
 
-    // a server that ran another mode than the one asked for would make the whole sweep measure something else: it stops here
+    // a server that ran another mode than the one asked for would make the whole sweep measure something else. The API stored and counted
+    // this run, so it gets a failed line with its id, and the sweep stops after the caller has written it.
     if (textAt(parsed.configuration, "settings", "retrievalMode") !== retrievalMode) {
-        return stop("The API reported another retrieval mode than the one the sweep asked for, so its runs would not measure that mode");
+        return {
+            parsed: null,
+            modeMismatch: true,
+            line: {
+                ...base,
+                runId: parsed.runId,
+                configurationHash: parsed.configurationHash,
+                status: "failed",
+                httpStatus: response.status,
+                error: MODE_MISMATCH_MESSAGE,
+                matches: [],
+                rank: null,
+                tokens: null,
+                timings: null
+            }
+        };
     }
 
     const matches = matchesOf(parsed);
@@ -751,6 +771,7 @@ const search = async (
 
     return {
         parsed,
+        modeMismatch: false,
         line: {
             ...base,
             runId: parsed.runId,
@@ -814,15 +835,24 @@ const sweepSearches = async (context: Context, ids: Map<string, string>, readyIn
             for (let repeat = 1; repeat <= prepared.repeat; repeat += 1) {
                 const wide = await search(context, entry, document, size, repeat, "wide", first);
                 first = false;
-                const reference = await search(context, entry, document, size, repeat, "reference", false);
+                // after a wide search that showed another mode no reference search is sent
+                const reference = wide.modeMismatch ? null : await search(context, entry, document, size, repeat, "reference", false);
 
-                for (const result of [wide, reference]) {
+                for (const result of reference === null ? [wide] : [wide, reference]) {
                     state.lines.push(result.line);
                     await appendRunLine(String(state.folder), result.line);
 
                     if (result.parsed !== null) {
                         rememberConfigurations(state, size, result.line.kind, result.parsed);
                     }
+                }
+
+                if (wide.modeMismatch || reference?.modeMismatch === true) {
+                    return stop(MODE_MISMATCH_MESSAGE);
+                }
+
+                if (reference === null) {
+                    continue;
                 }
 
                 // under exact search the reference run is what the wide run gives, cut to the default configuration

@@ -1,8 +1,8 @@
 // The definition of configuration version 1: the settings a user may change, and the caps on their values. The values
 // the settings have by default are data (the default_profile table, see migrations/004_default_profile.sql); what is
 // here is the server's own limit on them, and nothing a user or a profile can change. A value outside its cap is
-// refused, never shortened to fit. A cap changes with a new version of the configuration and a migration, not here
-// alone.
+// refused, never shortened to fit. Adding a value to an `allowed` list widens the cap here in code and keeps the version.
+// Narrowing a cap, or removing or renaming a value, needs a new version of the configuration and a migration.
 
 // stored with every profile and every snapshot; the server refuses to start when stored data is at another version
 export const CONFIGURATION_VERSION = 1;

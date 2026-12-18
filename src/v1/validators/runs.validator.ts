@@ -24,7 +24,7 @@ const searchOverridesSchema = ANSWER_SETTING_KEYS.reduce(
 );
 
 export const searchDocumentSchema = Joi.object<SearchDocumentInput>({
-    // the question rule of RAG Web, with its messages: trimmed before it is counted, so the limit is on the text that is embedded
+    // the question rule of RAG Web, with its messages: trimmed before it is counted, so the limit is on the trimmed question (an instructed mode embeds the instruction plus that question)
     question: Joi.string().trim().min(1).max(QUESTION_MAX_CHARACTERS).required().messages({
         "string.base": "Question must be a string",
         "string.empty": "Question cannot be empty",
