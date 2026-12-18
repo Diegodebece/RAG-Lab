@@ -420,6 +420,11 @@ const readCaps = (body: unknown): Caps => {
         return stop("The API did not report its limits in the shape this harness reads (GET /v1/configuration): is it the same version?");
     }
 
+    // the harness waits for room against this number: below 1 no upload could ever start, and a fraction means nothing
+    if (!Number.isInteger(caps.indexes.maxActivePerUser) || caps.indexes.maxActivePerUser < 1) {
+        return stop(`The API reports indexes.maxActivePerUser (MAX_ACTIVE_INDEX_BUILDS_PER_USER) as ${caps.indexes.maxActivePerUser}, and the harness needs a whole number of at least 1 to upload the documents`);
+    }
+
     return caps;
 };
 
@@ -537,6 +542,8 @@ const checkBudget = (prepared: Prepared, caps: Caps, existing: ExistingDocument[
 const activeBuildsOf = (documents: ExistingDocument[]): number =>
     documents.reduce((total, document) => total + document.indexes.filter((index) => index.status === "queued" || index.status === "indexing").length, 0);
 
+const describeActiveBuilds = (active: number): string => (active === 1 ? "1 build of the account is in progress" : `${active} builds of the account are in progress`);
+
 // Waits until the account has room for one more build, which an upload takes (it queues the first index of the document). It reads
 // GET /v1/documents each time, so it counts what the API counts, builds of other sizes and models included. The first time an upload
 // has to wait one line says so; at the deadline (the build timeout, taken when the wait starts) the sweep stops with the count, the cap
@@ -545,7 +552,13 @@ const waitForBuildRoom = async (context: Context, document: PreparedDocument): P
     const { client, options, state, output, sleep } = context;
     const poll = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
     const deadline = performance.now() + (options.buildTimeoutMs ?? DEFAULT_BUILD_TIMEOUT_MS);
-    const cap = state.caps?.indexes.maxActivePerUser ?? 0;
+
+    // the preflight sets the caps before any upload; without them the wait has nothing to compare against
+    if (state.caps === null) {
+        return stop(`The upload of ${document.name}.txt cannot wait for build room: the preflight did not read the limits of the API`);
+    }
+
+    const cap = state.caps.indexes.maxActivePerUser;
     let announced = false;
 
     for (;;) {
@@ -562,12 +575,12 @@ const waitForBuildRoom = async (context: Context, document: PreparedDocument): P
         }
 
         if (performance.now() > deadline) {
-            return stop(`The upload of ${document.name}.txt could not start within the build timeout: ${active} builds of the account are in progress and MAX_ACTIVE_INDEX_BUILDS_PER_USER allows ${cap} at a time`);
+            return stop(`The upload of ${document.name}.txt could not start within the build timeout: ${describeActiveBuilds(active)} and MAX_ACTIVE_INDEX_BUILDS_PER_USER allows ${cap} at a time`);
         }
 
         if (!announced) {
             announced = true;
-            output(`Waiting to upload ${document.name}.txt: ${active} builds of the account are in progress and MAX_ACTIVE_INDEX_BUILDS_PER_USER allows ${cap} at a time`);
+            output(`Waiting to upload ${document.name}.txt: ${describeActiveBuilds(active)} and MAX_ACTIVE_INDEX_BUILDS_PER_USER allows ${cap} at a time`);
         }
 
         await sleep(poll);
@@ -576,9 +589,10 @@ const waitForBuildRoom = async (context: Context, document: PreparedDocument): P
 
 // The documents, uploaded or found by their content hash; the hash the server gives must be the one worked out here, or the offsets of
 // the evidence would be wrong. Before each upload it waits until the account has room for a build (waitForBuildRoom), because an
-// upload queues the first index of the document and the API lets an account have a limited number of builds in progress. The body of
-// an upload is sent once: any answer but 202 (the cap on documents, a text the account already has, a 409 nobody expected) stops the
-// sweep at once with the server's message, with no comparing of messages.
+// upload queues the first index of the document and the API lets an account have a limited number of builds in progress. A 503 (the
+// shared queue is full, or the database is down) is sent again by the API client three times (BUSY_RETRY_DELAYS_MS in apiClient.ts)
+// and then the sweep stops (decision D6); every other answer but 202 (the cap on documents, a text the account already has, a 409
+// nobody expected) stops the sweep at once with the server's message, with no comparing of messages.
 const ensureDocuments = async (context: Context, existing: ExistingDocument[]): Promise<Map<string, string>> => {
     const { client, prepared, state } = context;
     const ids = new Map<string, string>();
