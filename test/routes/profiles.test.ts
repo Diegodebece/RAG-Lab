@@ -817,6 +817,61 @@ describe("PATCH /v1/profiles/:id", () => {
     });
 });
 
+describe("profiles with an instructed retrieval mode", () => {
+    const MODES = ["vector_query_instruction_document", "vector_query_instruction_web_search"];
+    const MODE_MESSAGE = "Retrieval mode must be one of vector, vector_query_instruction_document, vector_query_instruction_web_search";
+
+    it("creates a profile with each instructed mode: 201, the mode stored as sent, and no problem reported", { timeout: 15_000 }, async () => {
+        const ana = await createTestUser({ email: "ana@example.com" });
+
+        for (const retrievalMode of MODES) {
+            const response = await create(ana.auth, { name: retrievalMode, settings: { retrievalMode } });
+
+            assert.equal(response.status, 201, JSON.stringify(response.body));
+            assert.deepEqual(response.body.data.settings, { retrievalMode });
+            assert.deepEqual(response.body.data.problems, []);
+            assert.deepEqual((await rowById(response.body.data.id))?.settings, { retrievalMode });
+        }
+    });
+
+    it("patches a profile to each instructed mode, and back to vector", { timeout: 15_000 }, async () => {
+        const ana = await createTestUser({ email: "ana@example.com" });
+        const id = await createdId(ana.auth, { name: "Switching", settings: { topK: 4 } });
+
+        for (const retrievalMode of [...MODES, "vector"]) {
+            const response = await update(ana.auth, id, { settings: { retrievalMode } });
+
+            assert.equal(response.status, 200, JSON.stringify(response.body));
+            assert.deepEqual(response.body.data.settings, { retrievalMode });
+            assert.deepEqual(response.body.data.problems, []);
+            assert.deepEqual((await rowById(id))?.settings, { retrievalMode });
+        }
+    });
+
+    it("answers 400 with the message of the cap, and stores nothing, for a mode that is not one of the three", { timeout: 15_000 }, async () => {
+        const ana = await createTestUser({ email: "ana@example.com" });
+        // written straight into the table, so this test does not depend on the creation it checks next
+        const id = await seedRaw(ana.id, "Kept", JSON.stringify({ retrievalMode: "vector_query_instruction_document" }));
+        const before = await countAll();
+
+        for (const retrievalMode of ["vector_query_instruction", "vector_query_instruction_a", "Vector_Query_Instruction_Document"]) {
+            const created = await create(ana.auth, { name: "Refused", settings: { retrievalMode } });
+
+            assert.equal(created.status, 400, retrievalMode);
+            assert.equal(created.body.message, "Validation error");
+            assert.deepEqual(created.body.details, [MODE_MESSAGE]);
+
+            const patched = await update(ana.auth, id, { settings: { retrievalMode } });
+
+            assert.equal(patched.status, 400, retrievalMode);
+            assert.deepEqual(patched.body.details, [MODE_MESSAGE]);
+        }
+
+        assert.equal(await countAll(), before, "nothing was created");
+        assert.deepEqual((await rowById(id))?.settings, { retrievalMode: "vector_query_instruction_document" }, "the profile kept its mode");
+    });
+});
+
 describe("DELETE /v1/profiles/:id", () => {
     it("deletes the profile: 200 without data, and the next GET is 404", { timeout: 15_000 }, async () => {
         const ana = await createTestUser({ email: "ana@example.com" });

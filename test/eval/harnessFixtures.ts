@@ -1,5 +1,5 @@
 import { createServer } from "node:http";
-import type { RequestListener, Server } from "node:http";
+import type { RequestListener, Server, ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -121,8 +121,55 @@ export interface RecordingServer {
     tokens: Set<string>;
     // when set, the content hash in the answer to an upload is replaced by another of the same length: a server that disagrees with the harness
     tamperWithUploads: boolean;
+    // when set, GET /v1/configuration lists only "vector" as the allowed values of the retrieval mode: an API that has not got the instructed modes
+    reportOnlyVectorMode: boolean;
+    // when set, the answers to a search report "vector" as the retrieval mode of their configuration, whatever mode ran: a server that
+    // does not run the mode that was asked for
+    tamperWithSearchMode: boolean;
     close: () => Promise<void>;
 }
+
+// Replaces the body of the answer being written with what `change` makes of its text. The length header is worked out again, because
+// the new text need not have the length of the old one.
+const rewriteAnswer = (res: ServerResponse, change: (text: string) => string): void => {
+    const originalEnd = res.end.bind(res) as (...args: unknown[]) => unknown;
+
+    res.end = ((chunk?: unknown, ...rest: unknown[]) => {
+        if (typeof chunk === "string" || Buffer.isBuffer(chunk)) {
+            const text = change(chunk.toString("utf8"));
+
+            if (!res.headersSent) {
+                res.setHeader("Content-Length", Buffer.byteLength(text, "utf8"));
+            }
+
+            return originalEnd(text, "utf8");
+        }
+
+        return originalEnd(chunk, ...rest);
+    }) as typeof res.end;
+};
+
+const onlyVectorMode = (text: string): string => {
+    const body = JSON.parse(text) as { data?: { settings?: { key: string; allowed?: string[] }[] } };
+
+    for (const setting of body.data?.settings ?? []) {
+        if (setting.key === "retrievalMode") {
+            setting.allowed = ["vector"];
+        }
+    }
+
+    return JSON.stringify(body);
+};
+
+const reportVectorMode = (text: string): string => {
+    const body = JSON.parse(text) as { data?: { configuration?: { settings?: { retrievalMode?: string } } } };
+
+    if (body.data?.configuration?.settings !== undefined) {
+        body.data.configuration.settings.retrievalMode = "vector";
+    }
+
+    return JSON.stringify(body);
+};
 
 // A real HTTP server around the app, on a free port of this computer, that records what it is asked.
 export const startRecordingServer = async (app: RequestListener): Promise<RecordingServer> => {
@@ -133,6 +180,8 @@ export const startRecordingServer = async (app: RequestListener): Promise<Record
         requests,
         tokens,
         tamperWithUploads: false,
+        reportOnlyVectorMode: false,
+        tamperWithSearchMode: false,
         close: () => new Promise<void>((resolve) => {
             server.closeAllConnections();
             server.close(() => resolve());
@@ -158,6 +207,14 @@ export const startRecordingServer = async (app: RequestListener): Promise<Record
 
                 return originalEnd(chunk, ...rest);
             }) as typeof res.end;
+        }
+
+        if (recording.reportOnlyVectorMode && req.method === "GET" && req.url === "/v1/configuration") {
+            rewriteAnswer(res, onlyVectorMode);
+        }
+
+        if (recording.tamperWithSearchMode && req.method === "POST" && /^\/v1\/documents\/[^/]+\/search$/.test(req.url ?? "")) {
+            rewriteAnswer(res, reportVectorMode);
         }
 
         app(req, res);

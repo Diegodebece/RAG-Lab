@@ -387,7 +387,7 @@ describe("formatSummary: by question type", () => {
     const summaryWith = (byType: unknown): Summary => {
         const size = summarizeSize(linesOf(SCENARIO, false), CHUNK_COUNT, [], sweepOf(SCENARIO, false));
 
-        return { sweepId: "20261127T100000Z-invented", sizes: { 300: { ...size, byType } as unknown as Summary["sizes"][string] }, warnings: [], aborted: null };
+        return { sweepId: "20261127T100000Z-invented", retrievalMode: "vector", sizes: { 300: { ...size, byType } as unknown as Summary["sizes"][string] }, warnings: [], aborted: null };
     };
 
     it("prints the header and one line for each type, in the fixed order, after the overall lines of the size", () => {
@@ -443,7 +443,7 @@ describe("formatSummary: the failed cases", () => {
     const printed = (specs: Spec[], failedAtThisSize: string[]): string[] => {
         const size = summarizeSize(linesOf(specs, true), CHUNK_COUNT, failedAtThisSize, sweepOf(specs, true));
 
-        return formatSummary({ sweepId: "20261127T100000Z-invented", sizes: { 300: size }, warnings: [], aborted: null });
+        return formatSummary({ sweepId: "20261127T100000Z-invented", retrievalMode: "vector", sizes: { 300: size }, warnings: [], aborted: null });
     };
 
     const sizeLine = (lines: string[]): string => {
@@ -492,9 +492,29 @@ describe("formatSummary: the failed cases", () => {
     it("prints no ', failed' on any line of a sweep where nothing failed, typed or not", () => {
         for (const typed of [true, false]) {
             const size = summarizeSize(linesOf(SCENARIO, typed), CHUNK_COUNT, [], sweepOf(SCENARIO, typed));
-            const lines = formatSummary({ sweepId: "20261127T100000Z-invented", sizes: { 300: size }, warnings: [], aborted: null });
+            const lines = formatSummary({ sweepId: "20261127T100000Z-invented", retrievalMode: "vector", sizes: { 300: size }, warnings: [], aborted: null });
 
             assert.ok(!lines.some((line) => line.includes(", failed")), lines.join("\n"));
+        }
+    });
+});
+
+// The retrieval mode a sweep ran in is printed on the second line, right after the Sweep line, whatever the mode is.
+describe("formatSummary: the retrieval mode", () => {
+    const summaryIn = (retrievalMode: string): Summary => {
+        const size = summarizeSize(linesOf(SCENARIO, false), CHUNK_COUNT, [], sweepOf(SCENARIO, false));
+
+        return { sweepId: "20261127T100000Z-invented", retrievalMode, sizes: { 300: size }, warnings: [], aborted: null } as Summary;
+    };
+
+    it("prints 'Retrieval mode: <mode>' as the second line, right after the Sweep line, for vector and for an instructed mode", () => {
+        for (const mode of ["vector", "vector_query_instruction_document", "vector_query_instruction_web_search"]) {
+            const lines = formatSummary(summaryIn(mode));
+
+            assert.equal(lines[0], "Sweep 20261127T100000Z-invented");
+            assert.equal(lines[1], `Retrieval mode: ${mode}`);
+            assert.ok(lines[2].startsWith("Chunk size 300:"), `the size follows: ${lines[2]}`);
+            assert.equal(lines.filter((line) => line.startsWith("Retrieval mode:")).length, 1, "printed once");
         }
     });
 });

@@ -5,7 +5,7 @@ import { createHash } from "node:crypto";
 import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { modelList, startFakeOllama } from "../doubles/fakeOllama.js";
+import { fakeTokenCount, modelList, startFakeOllama } from "../doubles/fakeOllama.js";
 import { CASES, DOCUMENT_NAME, DOCUMENT_TEXT, INSTALLED_MODELS, TYPED_CASES, keywordEmbeddings, keywordVector, sentence, startRecordingServer, writeDataFolder } from "./harnessFixtures.js";
 import type { InventedCase, RecordingServer } from "./harnessFixtures.js";
 
@@ -44,6 +44,15 @@ import type { InventedCase, RecordingServer } from "./harnessFixtures.js";
 //       present, in the fixed order, or "Question types: none in this set"
 //     a set with a questionType that is not one of the five, or with a type on some cases and not on others (checked over the whole
 //       set, whatever questionIds says), is refused before any request, exit code 1, naming the cases and never the value
+//   Retrieval mode (the option retrievalMode, default "vector"; the flag --retrieval-mode=<value> of src/eval/retrieval.ts):
+//     one of the three modes the API's caps allow, checked in prepare, so a check refuses an unknown one too, before any request (exit 1,
+//       folder null, a message that names the allowed modes)
+//     the preflight reads GET /v1/configuration, data.settings[], finds retrievalMode and needs the mode in its "allowed" list, else it stops
+//       before any upload, build or search, naming the mode
+//     every search (wide and reference, also in vector mode) sends it in its overrides, and the configuration the API reports for each
+//       search must have the mode asked for, else the sweep stops at that search (exit 1, manifest.aborted says the API ran another mode)
+//     the folder is <time>-<set> for vector and <time>-<set>-<mode> for another mode; manifest.json has retrievalMode right after
+//       repeat, summary.json right after sweepId, and the printed summary has the line "Retrieval mode: <mode>" right after "Sweep <id>"
 // Never reads RAG_LAB_DATA_DIR or any other private folder: the data folder is made here, with invented texts.
 
 process.env.SECRET_KEY = "test-secret-only-for-these-tests-0123456789";
@@ -93,6 +102,8 @@ const resetWorld = async (): Promise<void> => {
     server.requests.splice(0);
     server.tokens.clear();
     server.tamperWithUploads = false;
+    server.reportOnlyVectorMode = false;
+    server.tamperWithSearchMode = false;
     fake.requests.splice(0);
     fake.respond("/api/embed", keywordEmbeddings);
     fake.respond("/api/tags", modelList(INSTALLED_MODELS));
@@ -130,6 +141,7 @@ interface RunLine {
     questionType: string | null;
     matches: { chunkIndex: number; score: number }[];
     rank: number | null;
+    tokens: number | null;
     warmup: boolean;
 }
 
@@ -456,6 +468,7 @@ describe("a sweep at chunk sizes 300 and 500", () => {
             const settings = (byId.get(line.runId)?.configuration.settings ?? {}) as Record<string, unknown>;
 
             assert.equal(settings.chunkSize, line.chunkSize, "the size of the line is the size the run used");
+            assert.equal(settings.retrievalMode, "vector", "a sweep that is not given a mode runs in vector mode, and says so in every search");
 
             if (line.kind === "wide") {
                 assert.equal(settings.topK, 30);
@@ -633,6 +646,293 @@ describe("a sweep of some of the questions", () => {
         assert.deepEqual(manifest.set, { name: SET, sha256: createHash("sha256").update(await readFile(path.join(dataDirectory, "eval", "sets", `${SET}.json`))).digest("hex"), cases: 2, questionTypes: { direct: 1, unanswerable: 1 } });
         assert.deepEqual(Object.keys(entry.byType), ["direct", "unanswerable"]);
         assert.ok(!lines.some((line) => line.startsWith("    two-passage:")), "no line for a type that is not in the sweep");
+    });
+});
+
+// The question-time instruction: the same document and the same indexes, searched with the question embedded as an instructed query. The
+// text is written here as a literal, with a real line feed, and never read from the app.
+const DOCUMENT_MODE = "vector_query_instruction_document";
+const DOCUMENT_PREFIX = "Instruct: Given a question about a document, retrieve the passages of the document that answer the question\nQuery:";
+const ALLOWED_MODES = ["vector", "vector_query_instruction_document", "vector_query_instruction_web_search"];
+
+const questionOf = (id: string): string => String(CASES.find((item) => item.id === id)?.question);
+
+const embedInputs = (): string[][] =>
+    fake.requests.filter((entry) => entry.path === "/api/embed").map((entry) => (entry.body as { input: string[] }).input);
+
+describe("a sweep in an instructed retrieval mode, a minute after one in vector mode, at chunk size 500", () => {
+    let dataDirectory = "";
+    const vectorLines: string[] = [];
+    const documentLines: string[] = [];
+    let vectorOutcome: Awaited<ReturnType<typeof runRetrievalSweep>>;
+    let documentOutcome: Awaited<ReturnType<typeof runRetrievalSweep>>;
+    let vectorRuns: RunLine[] = [];
+    let documentRuns: RunLine[] = [];
+    let vectorManifest: Record<string, unknown> = {};
+    let documentManifest: Record<string, unknown> = {};
+    let vectorSummary: Record<string, unknown> = {};
+    let documentSummary: Record<string, unknown> = {};
+    let documentText = "";
+    // what the document sweep alone did: the requests it made to the API and to the model server, and the rows it added
+    let documentServerRequests: { method: string; url: string }[] = [];
+    let documentEmbedInputs: string[][] = [];
+    const rowsBeforeDocument: Record<string, number> = {};
+    const rowsAfterDocument: Record<string, number> = {};
+
+    const countAll = async (): Promise<Record<string, number>> => ({
+        documents: await countRows("documents"),
+        indexes: await countRows("document_indexes"),
+        chunks: await countRows("chunks"),
+        builds: await countRows("index_build_usage")
+    });
+
+    before(async () => {
+        await resetWorld();
+        dataDirectory = await newDataFolder();
+
+        vectorOutcome = await runRetrievalSweep(sweepOptions(dataDirectory, vectorLines, { sizes: [500] }));
+        assert.ok(vectorOutcome.folder, `the vector sweep did not write a folder: ${JSON.stringify(vectorOutcome)}`);
+
+        Object.assign(rowsBeforeDocument, await countAll());
+        const serverMark = server.requests.length;
+        const fakeMark = fake.requests.length;
+
+        documentOutcome = await runRetrievalSweep(sweepOptions(dataDirectory, documentLines, { sizes: [500], retrievalMode: DOCUMENT_MODE, now: () => new Date(START + 60_000) }));
+        assert.ok(documentOutcome.folder, `the document-mode sweep did not write a folder: ${JSON.stringify(documentOutcome)}`);
+
+        Object.assign(rowsAfterDocument, await countAll());
+        documentServerRequests = server.requests.slice(serverMark);
+        documentEmbedInputs = fake.requests.slice(fakeMark).filter((entry) => entry.path === "/api/embed").map((entry) => (entry.body as { input: string[] }).input);
+
+        vectorRuns = await readLines(vectorOutcome.folder);
+        documentRuns = await readLines(documentOutcome.folder);
+        vectorManifest = await readJson(path.join(vectorOutcome.folder, "manifest.json"));
+        documentManifest = await readJson(path.join(documentOutcome.folder, "manifest.json"));
+        vectorSummary = await readJson(path.join(vectorOutcome.folder, "summary.json"));
+        documentSummary = await readJson(path.join(documentOutcome.folder, "summary.json"));
+        documentText = [
+            ...(await Promise.all(["manifest.json", "runs.jsonl", "summary.json"].map((name) => readFile(path.join(String(documentOutcome.folder), name), "utf8")))),
+            ...documentLines
+        ].join("\n");
+    }, { timeout: 180_000 });
+
+    it("ends both sweeps with exit code 0, the second in a folder that names the mode: <time>-<set>-<mode>", { timeout: 120_000 }, () => {
+        assert.equal(vectorOutcome.exitCode, 0, JSON.stringify(vectorOutcome));
+        assert.equal(documentOutcome.exitCode, 0, JSON.stringify(documentOutcome));
+        assert.equal(documentOutcome.message, null);
+        assert.equal(path.resolve(String(vectorOutcome.folder)), path.join(dataDirectory, "results", "retrieval", "20261127T100000Z-invented"), "vector mode keeps the name it had");
+        assert.equal(path.resolve(String(documentOutcome.folder)), path.join(dataDirectory, "results", "retrieval", "20261127T100100Z-invented-vector_query_instruction_document"));
+    });
+
+    it("uploads nothing, builds nothing and embeds no chunk again: the document and its index are the ones the vector sweep used", { timeout: 120_000 }, () => {
+        assert.equal(documentServerRequests.filter((request) => request.method === "POST" && request.url === "/v1/documents").length, 0, "no upload");
+        assert.deepEqual(rowsAfterDocument, rowsBeforeDocument, "no document, index, chunk or build was added");
+        assert.deepEqual(rowsAfterDocument, { documents: 1, indexes: 1, chunks: rowsBeforeDocument.chunks, builds: rowsBeforeDocument.builds });
+
+        for (const input of documentEmbedInputs.flat()) {
+            assert.ok(!input.includes("copper lantern") && !DOCUMENT_TEXT.includes(input), "a piece of the document went to the model server");
+        }
+    });
+
+    it("stores every run of each sweep with the mode it ran in: wide and reference, vector for the first sweep and the instructed mode for the second", { timeout: 120_000 }, async () => {
+        const rows = await readRuns();
+        const byId = new Map(rows.map((row) => [row.id, row]));
+
+        assert.equal(rows.length, vectorRuns.length + documentRuns.length);
+        assert.deepEqual(new Set(documentRuns.map((line) => line.kind)), new Set(["wide", "reference"]));
+
+        for (const [lines, mode] of [[vectorRuns, "vector"], [documentRuns, DOCUMENT_MODE]] as const) {
+            assert.ok(lines.length > 0);
+
+            for (const line of lines) {
+                const settings = (byId.get(line.runId)?.configuration.settings ?? {}) as Record<string, unknown>;
+
+                assert.equal(settings.retrievalMode, mode, `${line.questionId} (${line.kind})`);
+            }
+        }
+    });
+
+    it("sends the instructed question to the model server for every search of the second sweep, and nothing else: the prefix, then the case's question", { timeout: 120_000 }, () => {
+        assert.equal(documentEmbedInputs.length, CASES.length * 2, "one embedding for each wide and reference search");
+
+        for (const input of documentEmbedInputs) {
+            assert.equal(input.length, 1, "one text a request");
+            assert.ok(input[0].startsWith(DOCUMENT_PREFIX), "starts with the instruction");
+        }
+
+        const expected = CASES.flatMap((item) => [`${DOCUMENT_PREFIX}${item.question}`, `${DOCUMENT_PREFIX}${item.question}`]).sort();
+
+        assert.deepEqual(documentEmbedInputs.map((input) => input[0]).sort(), expected, "each ends with its question, exactly once per search");
+    });
+
+    it("records the mode in manifest.json (right after repeat) and in summary.json (right after sweepId), vector for the first sweep", { timeout: 120_000 }, () => {
+        assert.equal(vectorManifest.retrievalMode, "vector");
+        assert.equal(documentManifest.retrievalMode, DOCUMENT_MODE);
+        assert.equal(vectorSummary.retrievalMode, "vector");
+        assert.equal(documentSummary.retrievalMode, DOCUMENT_MODE);
+
+        for (const manifest of [vectorManifest, documentManifest]) {
+            const keys = Object.keys(manifest);
+
+            assert.equal(keys[keys.indexOf("repeat") + 1], "retrievalMode", keys.join(", "));
+        }
+
+        for (const summary of [vectorSummary, documentSummary]) {
+            assert.deepEqual(Object.keys(summary).slice(0, 2), ["sweepId", "retrievalMode"]);
+        }
+    });
+
+    it("prints 'Retrieval mode: <mode>' right after the Sweep line, in both sweeps", { timeout: 120_000 }, () => {
+        for (const [lines, mode] of [[vectorLines, "vector"], [documentLines, DOCUMENT_MODE]] as const) {
+            const sweep = lines.findIndex((line) => line.startsWith("Sweep "));
+
+            assert.notEqual(sweep, -1, lines.join("\n"));
+            assert.equal(lines[sweep + 1], `Retrieval mode: ${mode}`);
+            assert.equal(lines.filter((line) => line.startsWith("Retrieval mode:")).length, 1);
+        }
+    });
+
+    it("finds no difference in the hashes: no warning of one, and the wide configuration of the second sweep has a hash of its own", { timeout: 120_000 }, () => {
+        assert.deepEqual(documentSummary.warnings, []);
+        assert.ok(!documentLines.some((line) => /mismatch|differs? from|hash of the wide/i.test(line)), documentLines.join("\n"));
+
+        const wideHash = (manifest: Record<string, unknown>): unknown => ((manifest.configurationHashes as Record<string, { wide: unknown }>)["500"]).wide;
+
+        assert.match(String(wideHash(vectorManifest)), /^[0-9a-f]{64}$/);
+        assert.match(String(wideHash(documentManifest)), /^[0-9a-f]{64}$/);
+        assert.notEqual(wideHash(documentManifest), wideHash(vectorManifest), "the mode is part of the configuration, so its hash changes");
+    });
+
+    it("reports on each line the tokens of the instructed text in the second sweep and of the raw question in the first", { timeout: 120_000 }, () => {
+        assert.ok(documentRuns.length > 0 && vectorRuns.length > 0);
+
+        for (const line of documentRuns) {
+            assert.equal(line.tokens, fakeTokenCount(`${DOCUMENT_PREFIX}${questionOf(line.questionId)}`), `${line.questionId} (${line.kind})`);
+        }
+
+        for (const line of vectorRuns) {
+            assert.equal(line.tokens, fakeTokenCount(questionOf(line.questionId)), `${line.questionId} (${line.kind})`);
+        }
+    });
+
+    it("writes no question, passage or text of the document, and no password or token, in any file or printed line of the instructed sweep", { timeout: 120_000 }, () => {
+        const secrets = [
+            PASSWORD,
+            ...server.tokens,
+            ...CASES.map((item) => item.question),
+            ...CASES.flatMap((item) => item.passages),
+            sentence("alpha", 0),
+            sentence("delta", 8),
+            DOCUMENT_TEXT.slice(0, 60),
+            "copper lantern",
+            "Who painted the moon"
+        ];
+
+        assert.ok(server.tokens.size >= 1, "the test saw the harness's token");
+
+        for (const secret of secrets) {
+            assert.ok(!documentText.includes(secret), `a file or a line holds "${secret.slice(0, 40)}"`);
+        }
+    });
+});
+
+describe("a retrieval mode the harness refuses before any request", () => {
+    beforeEach(resetWorld);
+
+    for (const mode of ["hybrid", "Vector", "vector_query_instruction", ""]) {
+        for (const check of [false, true]) {
+            it(`refuses the mode ${JSON.stringify(mode)}${check ? " in a check" : ""}: exit 1, no folder, the allowed modes named, and no request to the API or the model server`, { timeout: 60_000 }, async () => {
+                const lines: string[] = [];
+
+                const outcome = await runRetrievalSweep(sweepOptions(await newDataFolder(), lines, { sizes: [500], questionIds: ["q-alpha"], retrievalMode: mode, check }));
+
+                assert.equal(outcome.exitCode, 1, JSON.stringify(outcome));
+                assert.equal(outcome.folder, null);
+                assert.equal(typeof outcome.message, "string");
+
+                for (const allowed of ALLOWED_MODES) {
+                    assert.ok(String(outcome.message).includes(allowed), `the message names ${allowed}: ${String(outcome.message)}`);
+                }
+
+                assert.deepEqual(server.requests, [], "no request, not even a login");
+                assert.deepEqual(fake.requests, [], "nor to the model server");
+                assert.equal(await countRows("documents"), 0);
+            });
+        }
+    }
+
+    it("lets a check with an allowed instructed mode print the same lines as a check without a mode, and send no request", { timeout: 30_000 }, async () => {
+        const dataDirectory = await newDataFolder(TYPED_CASES);
+        const plain: string[] = [];
+
+        const without = await runRetrievalSweep(sweepOptions(dataDirectory, plain, { check: true }));
+
+        assert.equal(without.exitCode, 0);
+
+        for (const mode of ["vector", DOCUMENT_MODE, "vector_query_instruction_web_search"]) {
+            const lines: string[] = [];
+
+            const outcome = await runRetrievalSweep(sweepOptions(dataDirectory, lines, { check: true, retrievalMode: mode }));
+
+            assert.equal(outcome.exitCode, 0, `${mode}: ${JSON.stringify(outcome)}`);
+            assert.equal(outcome.folder, null);
+            assert.deepEqual(lines, plain, mode);
+        }
+
+        assert.deepEqual(server.requests, [], "no request reached the API");
+        assert.deepEqual(fake.requests, [], "nor the model server");
+    });
+});
+
+describe("a retrieval mode the API does not offer, or does not run", () => {
+    beforeEach(resetWorld);
+
+    it("stops before any upload, build or search, naming the mode, when the API lists only vector among the modes it allows", { timeout: 60_000 }, async () => {
+        const lines: string[] = [];
+        server.reportOnlyVectorMode = true;
+
+        const outcome = await runRetrievalSweep(sweepOptions(await newDataFolder(), lines, { sizes: [500], retrievalMode: DOCUMENT_MODE }));
+
+        assert.equal(outcome.exitCode, 1, JSON.stringify(outcome));
+        assert.equal(outcome.folder, null, "nothing was spent, so no folder was made");
+        assert.ok(String(outcome.message).includes(DOCUMENT_MODE), String(outcome.message));
+        assert.equal(server.requests.filter((request) => request.method === "POST" && request.url === "/v1/documents").length, 0, "no upload");
+        assert.equal(server.requests.filter((request) => request.url.includes("/indexes")).length, 0, "no build");
+        assert.equal(server.requests.filter((request) => request.url.endsWith("/search")).length, 0, "no search");
+        assert.equal(await countRows("documents"), 0);
+        assert.equal(await countRows("runs"), 0);
+        assert.deepEqual(embedInputs(), [], "nothing was embedded");
+    });
+
+    it("still runs a vector sweep against an API that lists only vector", { timeout: 120_000 }, async () => {
+        const lines: string[] = [];
+        server.reportOnlyVectorMode = true;
+
+        const outcome = await runRetrievalSweep(sweepOptions(await newDataFolder(), lines, { sizes: [500], questionIds: ["q-alpha"] }));
+
+        assert.equal(outcome.exitCode, 0, JSON.stringify(outcome));
+        assert.equal(await countRows("runs"), 2);
+    });
+
+    it("stops at the first search, with exit 1, when the API reports another retrieval mode than the one asked for, and says so in manifest.json", { timeout: 120_000 }, async () => {
+        const lines: string[] = [];
+        server.tamperWithSearchMode = true;
+
+        const outcome = await runRetrievalSweep(sweepOptions(await newDataFolder(), lines, { sizes: [500], questionIds: ["q-alpha"], retrievalMode: DOCUMENT_MODE }));
+
+        assert.equal(outcome.exitCode, 1, JSON.stringify(outcome));
+        assert.ok(outcome.folder, "what was measured is kept, with the reason it stopped");
+        assert.match(String(outcome.message), /another retrieval mode/i);
+        assert.equal(server.requests.filter((request) => request.url.endsWith("/search")).length, 1, "the sweep stopped at the first search: the reference search was not sent");
+
+        const manifest = await readJson(path.join(String(outcome.folder), "manifest.json"));
+        const summary = await readJson(path.join(String(outcome.folder), "summary.json"));
+
+        assert.match(String(manifest.aborted), /another retrieval mode/i);
+        assert.equal(manifest.aborted, outcome.message);
+        assert.equal(summary.aborted, manifest.aborted);
+        assert.equal(manifest.retrievalMode, DOCUMENT_MODE, "the mode that was asked for");
+        assert.ok(lines.some((line) => line.startsWith("Stopped before the end:")), lines.join("\n"));
     });
 });
 
