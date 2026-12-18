@@ -236,6 +236,8 @@ Changed on 2026-12-11 (question types, approved by the owner with the plan): a c
 - **Safety.** The loader refuses a case id with a control character (U+0000 to U+001F, U+007F to U+009F), naming the case by its position and never echoing the id; the orchestrator chose that class without asking, and the owner can reverse it.
 - **Charts.** The shape is meant for the playground analytics of layer 10 to read directly; no chart is built now.
 
+Decided on 2026-12-12 (E1 round 1, by the owner): the lab notebook (`docs/experiments/`, one entry per experiment and `leaderboard.md`) names the English sets by their file names, as this document does, and the Spanish sets only by neutral aliases (`es-multi`, 266 cases in 6 documents; `es-single`, 45 cases in 1 document). The mapping lives only in `RAG_LAB_DATA_DIR\eval\set-aliases.json`. Question ids of the Spanish sets stay out of the notebook too, because they name their documents. Found in the same round: the harness's upload step does not wait out a 409 from `MAX_ACTIVE_INDEX_BUILDS_PER_USER` (default 1) and its preflight does not check that cap, so a sweep that uploads two or more new documents stops at the second upload; until the harness is fixed, the owner raises that cap with the others.
+
 ## 8. Agent team
 
 Development agents run on Claude models, not on the local models.
