@@ -849,13 +849,13 @@ The one-at-a-time set, the waiting count and the per-minute counter are in memor
 
 The harness uses its own `OLLAMA_BASE_URL` to read the model digests, and that address is not compared with the API's (a mismatch would record another machine's models). Its client retries a 429 that says when its window resets, and a 503 (up to three more times); a 504 is not retried, and a daily 429 stops the sweep.
 
-**Waiting to upload (2026-12-18).** An upload queues the first index of its document, and the API lets an account have `MAX_ACTIVE_INDEX_BUILDS_PER_USER` builds in progress, so before each upload of a document not found by `contentHash` the harness reads `GET /v1/documents`, counts the account's queued and indexing indexes (every document, any size or model, as `assertBuildCapacityService` does) and waits until the count is below `caps.indexes.maxActivePerUser`, the cap the preflight read. It polls at the poll interval and the wait for each upload is bounded by `--build-timeout-minutes`; at the deadline the sweep stops naming the count, the cap and the file name, never the text. It also covers a build left in progress before the sweep started. The first time an upload waits it prints `Waiting to upload <name>.txt: <n> builds of the account are in progress and MAX_ACTIVE_INDEX_BUILDS_PER_USER allows <cap> at a time`.
+**Waiting to upload (2026-12-18).** An upload queues the first index of its document, and the API lets an account have `MAX_ACTIVE_INDEX_BUILDS_PER_USER` builds in progress, so before each upload of a document not found by `contentHash` the harness reads `GET /v1/documents`, counts the account's queued and indexing indexes (every document, any size or model, as `assertBuildCapacityService` does) and waits until the count is below `caps.indexes.maxActivePerUser`, the cap the preflight read. It polls at the poll interval and the wait for each upload is bounded by `--build-timeout-minutes`; at the deadline the sweep stops naming the count, the cap and the file name, never the text. It also covers a build left in progress before the sweep started. The first time an upload waits it prints `Waiting to upload <name>.txt: <n> builds of the account are in progress and MAX_ACTIVE_INDEX_BUILDS_PER_USER allows <cap> at a time` (`1 build ... is in progress` for one). The preflight (`readCaps`) refuses a reported `indexes.maxActivePerUser` that is not a whole number of at least 1 before any upload; the real API's minimum is 1, so this only catches another server. Without caps from the preflight the wait stops instead of guessing.
 
 > [!NOTE]
 > **Decision:** the harness waits for room before each upload by reading the server's state (`GET /v1/documents`), and does not retry the upload on a 409 (2026-12-18, approved by the owner). The count follows the API's own rule, so builds of other sizes and models count too; a list that does not answer 200 stops the sweep.
 
 > [!NOTE]
-> **Decision:** the body of an upload is sent once, and any answer other than 202 (the documents cap, a text the account already has, an unexpected 409) stops the sweep at once with the server's message (2026-12-18). No message text is matched, so a reworded server message cannot change what the harness does.
+> **Decision (D6):** a 503 on an upload (the shared queue is full, or the database is down) is sent again by the API client three times, then the sweep stops; any other answer than 202 (the documents cap, a text the account already has, an unexpected 409) stops the sweep at once with the server's message (2026-12-18, kept by the owner after the audit). No message text is matched, so a reworded server message cannot change what the harness does.
 
 > [!NOTE]
 > **Decision:** the preflight does not refuse on `MAX_ACTIVE_INDEX_BUILDS_PER_USER` (2026-12-18), because waiting now works; the value stays recorded in `manifest.caps`. After the merge the owner may remove the raised value from the dev `.env`: with a high cap the uploads simply never wait.
@@ -864,7 +864,16 @@ The harness uses its own `OLLAMA_BASE_URL` to read the model digests, and that a
 > **Decision:** `ensureIndex` keeps waiting out any 409 or 503 on its route (2026-12-18). That route can only answer the "in progress" and "index changed" 409s and the queue-full or database-down 503s, all of which clear on their own. A 503 on upload is handled as before: the client retries three times, then the sweep stops, and a rerun reuses the uploaded documents by hash.
 
 > [!NOTE]
-> **Decision:** the structure skill's `src/eval/` rule gained one sentence (2026-12-18): a step that a capacity cap can refuse waits for room by reading the server's state before sending, and never resends a refused write; a refusal that waiting cannot clear stops at once with the server's message.
+> **Decision:** the structure skill's `src/eval/` rule gained one sentence (2026-12-18): a step that a capacity cap can refuse waits for room by reading the server's state before sending, and never resends a refused write (only the API client's own retry of a busy 503 sends a body again); a refusal that waiting cannot clear stops at once with the server's message.
+
+> [!NOTE]
+> **Decision (open items of the upload wait, 2026-12-18):** these were found by the audit and are not fixed in this change:
+> - A 503 on `GET /v1/documents` during the wait stops the sweep after the client's retries, while `ensureIndex` waits the same 503 out. The owner kept it so; it could change later.
+> - No test runs the wait with a cap of 2, or checks that the deadline restarts for each upload.
+> - The test worker's 10 s timer can still meet a TRUNCATE (flakiness that was already there).
+> - Two files of a set with the same cleaned text still stop the sweep with "same text" (already so).
+> - `--build-timeout-minutes` and `pollIntervalMs` are not bounded, and the wait shares them with `ensureIndex` (already so).
+> - The harness reads the API's answers with no byte limit and echoes the server's message as it is (already so, listed above with the Ollama answer cap; not duplicated).
 
 **Question types (2026-12-11).** A case may carry `questionType`: `direct`, `paraphrase`, `two-passage`, `cross-reference` or `unanswerable` (`QUESTION_TYPES` in `evaluationSet.ts`, in that order). The harness reports the retrieval metrics per type as well as overall:
 
