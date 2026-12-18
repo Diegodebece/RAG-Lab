@@ -398,3 +398,54 @@ describe("embedTextsService: answers read as before", () => {
         );
     });
 });
+
+// The answer is over the limit as soon as the last byte it may have arrives; closing the connection afterwards may be slow, and a
+// timeout or an abort that lands in that time is not what is wrong with the answer. fetch is replaced by a function that returns a
+// body whose data is all delivered at once and whose cancel() takes 300 ms (a timer, so the timing does not depend on a network):
+// the signal given to fetch does not touch that body, only the slow cancel is in play.
+describe("embedTextsService: an answer over the limit while the connection closes slowly", () => {
+    const SLOW_CANCEL_MS = 300;
+
+    const overLimitBodyWithSlowCancel = (): { response: Response; cancelled: Promise<void> } => {
+        let markCancelled: () => void = () => {};
+        const cancelled = new Promise<void>((resolve) => {
+            markCancelled = resolve;
+        });
+        // no close(): the source has more to say, so reader.cancel() reaches this cancel()
+        const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+                controller.enqueue(new Uint8Array(cap + 1).fill(97));
+            },
+            async cancel() {
+                await new Promise((resolve) => setTimeout(resolve, SLOW_CANCEL_MS));
+                markCancelled();
+            }
+        });
+
+        return { response: new Response(stream, { status: 200, headers: { "Content-Type": "application/json" } }), cancelled };
+    };
+
+    it("throws MalformedModelAnswerError, not the 504, when the timeout fires while the body of an answer over the limit is being cancelled", { timeout: 10_000 }, async (t) => {
+        const { response, cancelled } = overLimitBodyWithSlowCancel();
+        t.mock.method(globalThis, "fetch", async () => response);
+
+        const error = await failureOf(embedTextsService(MODEL, ["a"], { timeoutMs: 100 }));
+
+        assert.ok(error instanceof MalformedModelAnswerError, `expected a MalformedModelAnswerError, got ${describeError(error)}`);
+        assert.match(error.message, /^Ollama answered with a body larger than \d+ bytes$/);
+        await cancelled;
+    });
+
+    it("throws MalformedModelAnswerError, not RequestCancelledError, when the caller aborts while the body of an answer over the limit is being cancelled", { timeout: 10_000 }, async (t) => {
+        const { response, cancelled } = overLimitBodyWithSlowCancel();
+        t.mock.method(globalThis, "fetch", async () => response);
+        const controller = new AbortController();
+        // the data is delivered at once: 100 ms in, the read is over and the cancel is in its 300 ms
+        setTimeout(() => controller.abort(), 100);
+
+        const error = await failureOf(embedTextsService(MODEL, ["a"], { timeoutMs: 60_000, signal: controller.signal }));
+
+        assert.ok(error instanceof MalformedModelAnswerError, `expected a MalformedModelAnswerError, got ${describeError(error)}`);
+        await cancelled;
+    });
+});

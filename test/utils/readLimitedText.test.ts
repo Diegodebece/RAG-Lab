@@ -137,6 +137,56 @@ describe("readLimitedText: decoding", () => {
     });
 });
 
+describe("readLimitedText: a limit that is not a count of bytes", () => {
+    // a source that counts its pulls: a refused limit must not read a byte. It ends after 20 chunks, so that a function that wrongly
+    // accepts the limit ends too, instead of reading for ever.
+    const countedStream = (counts: { pulls: number }): ReadableStream<Uint8Array> =>
+        new ReadableStream<Uint8Array>(
+            {
+                pull(controller) {
+                    if (++counts.pulls > 20) {
+                        controller.close();
+                        return;
+                    }
+
+                    controller.enqueue(bytes("abc"));
+                }
+            },
+            { highWaterMark: 0 }
+        );
+
+    const invalidLimits: [string, number][] = [
+        ["NaN", Number.NaN],
+        ["-1", -1],
+        ["1.5", 1.5],
+        ["Infinity", Number.POSITIVE_INFINITY],
+        ["-Infinity", Number.NEGATIVE_INFINITY],
+        ["a number beyond the safe integers", Number.MAX_SAFE_INTEGER + 1]
+    ];
+
+    for (const [label, maxBytes] of invalidLimits) {
+        it(`rejects with a RangeError, and reads nothing from the source, for a limit of ${label}`, { timeout: 5000 }, async () => {
+            const counts = { pulls: 0 };
+
+            await assert.rejects(readLimitedText(countedStream(counts), maxBytes), (error: unknown) => error instanceof RangeError);
+
+            assert.equal(counts.pulls, 0, "the source was not read");
+        });
+    }
+
+    it("rejects with a RangeError for an invalid limit even when there is no body", { timeout: 5000 }, async () => {
+        await assert.rejects(readLimitedText(null, Number.NaN), (error: unknown) => error instanceof RangeError);
+    });
+
+    it("accepts a limit of 0: an empty body is within it", { timeout: 5000 }, async () => {
+        assert.deepEqual(await readLimitedText(streamOf([]), 0), { text: "", overLimit: false });
+    });
+
+    it("accepts a limit of 0: one byte is over it, and nothing of it is kept", { timeout: 5000 }, async () => {
+        assert.deepEqual(await readLimitedText(streamOf([bytes("a")]), 0), { text: "", overLimit: true });
+    });
+});
+
 describe("readLimitedText: a source that fails", () => {
     const failingAfterOneChunk = (error: unknown): ReadableStream<Uint8Array> => {
         let pulls = 0;
