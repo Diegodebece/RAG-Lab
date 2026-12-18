@@ -498,7 +498,11 @@ The skills were copied from RAG Web unchanged, except for these changes:
   value keeps the configuration version, while narrowing needs a version and a migration. The structure skill's
   `src/eval/` rule gained: a sweep's arm comes from the closed list of the caps, is sent explicitly, checked in the
   preflight and against every reported configuration, recorded in the manifest and the summary and added to the
-  folder name, and a mismatch keeps the run that showed it as a failed line before stopping.
+  folder name, and a mismatch keeps the run that showed it as a failed line before stopping;
+- with the byte cap on Ollama's answers (2026-12-18) the service skill gained: an external answer is read as a stream
+  with a cap derived from the largest real answer plus a stated margin, counted on decompressed bytes; an over-cap
+  `Content-Length` is refused before reading; the over-cap error never echoes the body and is re-thrown ahead of the
+  abort and connection mappings; error details read only what they keep.
 
 `CLAUDE.md` is RAG Web's standards with a RAG Lab section on top: the loops, the approval gates, GitHub, private
 data and the hooks.
@@ -531,7 +535,10 @@ data and the hooks.
   (`MAX_QUEUED_INDEX_BUILDS`, 503; running builds are not counted), 6 builds per user in the last 24 hours, uploads
   included, a deletion not giving a build back (`MAX_INDEX_BUILDS_PER_DAY`, 429; the default is the number of allowed
   chunk sizes), and 100 builds for all users together in the last 24 hours (`MAX_INDEX_BUILDS_PER_DAY_TOTAL`, 429;
-  the owner asked for this cap to bound GPU time). Also `OLLAMA_TIMEOUT_MS`, 120000. The exemption for the harness
+  the owner asked for this cap to bound GPU time). Also `OLLAMA_TIMEOUT_MS`, 120000.
+  Changed on 2026-12-18: the answers of Ollama are read with a byte cap, `MAX_OLLAMA_ANSWER_BYTES` (479,296 bytes),
+  derived in code from the batch size and the vector size (twice the largest real answer), not an `.env` setting;
+  a longer body is a malformed answer. The exemption for the harness
   account stays in layer 10. No document is deleted automatically for now; the owner wants a 1-day lifetime for
   (non-admin) users later, to be revisited in layer 13 with hosting.
 - Hosting and domain for RAG Lab (RAG Web uses a Cloudflare tunnel).
