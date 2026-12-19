@@ -420,6 +420,11 @@ const readCaps = (body: unknown): Caps => {
         return stop("The API did not report its limits in the shape this harness reads (GET /v1/configuration): is it the same version?");
     }
 
+    // the harness waits for room against this number: below 1 no upload could ever start, and a fraction means nothing
+    if (!Number.isInteger(caps.indexes.maxActivePerUser) || caps.indexes.maxActivePerUser < 1) {
+        return stop(`The API reports indexes.maxActivePerUser (MAX_ACTIVE_INDEX_BUILDS_PER_USER) as ${caps.indexes.maxActivePerUser}, and the harness needs a whole number of at least 1 to upload the documents`);
+    }
+
     return caps;
 };
 
@@ -532,8 +537,62 @@ const checkBudget = (prepared: Prepared, caps: Caps, existing: ExistingDocument[
     }
 };
 
-// the documents, uploaded or found by their content hash; the hash the server gives must be the one worked out here, or the offsets of
-// the evidence would be wrong
+// The builds of the account in progress, counted the way the API counts them when it starts one (assertBuildCapacityService): the
+// indexes that are queued or indexing, of every document of the account, whatever their size or model.
+const activeBuildsOf = (documents: ExistingDocument[]): number =>
+    documents.reduce((total, document) => total + document.indexes.filter((index) => index.status === "queued" || index.status === "indexing").length, 0);
+
+const describeActiveBuilds = (active: number): string => (active === 1 ? "1 build of the account is in progress" : `${active} builds of the account are in progress`);
+
+// Waits until the account has room for one more build, which an upload takes (it queues the first index of the document). It reads
+// GET /v1/documents each time, so it counts what the API counts, builds of other sizes and models included. The first time an upload
+// has to wait one line says so; at the deadline (the build timeout, taken when the wait starts) the sweep stops with the count, the cap
+// and the file name, and no text of the document. An answer that is not a 200 stops the sweep too: it is not waited out.
+const waitForBuildRoom = async (context: Context, document: PreparedDocument): Promise<void> => {
+    const { client, options, state, output, sleep } = context;
+    const poll = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
+    const deadline = performance.now() + (options.buildTimeoutMs ?? DEFAULT_BUILD_TIMEOUT_MS);
+
+    // the preflight sets the caps before any upload; without them the wait has nothing to compare against
+    if (state.caps === null) {
+        return stop(`The upload of ${document.name}.txt cannot wait for build room: the preflight did not read the limits of the API`);
+    }
+
+    const cap = state.caps.indexes.maxActivePerUser;
+    let announced = false;
+
+    for (;;) {
+        const response = await client.send({ method: "GET", path: "/v1/documents" });
+
+        if (response.status !== 200) {
+            return stop(`The API did not list the documents before the upload of ${document.name}.txt (${describeAnswer(response.status, response.body)})`);
+        }
+
+        const active = activeBuildsOf(readExistingDocuments(response.body));
+
+        if (active < cap) {
+            return;
+        }
+
+        if (performance.now() > deadline) {
+            return stop(`The upload of ${document.name}.txt could not start within the build timeout: ${describeActiveBuilds(active)} and MAX_ACTIVE_INDEX_BUILDS_PER_USER allows ${cap} at a time`);
+        }
+
+        if (!announced) {
+            announced = true;
+            output(`Waiting to upload ${document.name}.txt: ${describeActiveBuilds(active)} and MAX_ACTIVE_INDEX_BUILDS_PER_USER allows ${cap} at a time`);
+        }
+
+        await sleep(poll);
+    }
+};
+
+// The documents, uploaded or found by their content hash; the hash the server gives must be the one worked out here, or the offsets of
+// the evidence would be wrong. Before each upload it waits until the account has room for a build (waitForBuildRoom), because an
+// upload queues the first index of the document and the API lets an account have a limited number of builds in progress. A 503 (the
+// shared queue is full, or the database is down) is sent again by the API client three times (BUSY_RETRY_DELAYS_MS in apiClient.ts)
+// and then the sweep stops (decision D6); every other answer but 202 (the cap on documents, a text the account already has, a 409
+// nobody expected) stops the sweep at once with the server's message, with no comparing of messages.
 const ensureDocuments = async (context: Context, existing: ExistingDocument[]): Promise<Map<string, string>> => {
     const { client, prepared, state } = context;
     const ids = new Map<string, string>();
@@ -546,6 +605,8 @@ const ensureDocuments = async (context: Context, existing: ExistingDocument[]): 
             state.documents.push({ name: document.name, id: found.id, contentHash: document.contentHash, characters: document.text.length, reused: true });
             continue;
         }
+
+        await waitForBuildRoom(context, document);
 
         // the first index of an upload is made at the size the body says: the first size of the sweep, so no other index is built
         const response = await client.send({ method: "POST", path: "/v1/documents", body: { filename: `${document.name}.txt`, text: document.text, chunkSize: prepared.sizes[0] } });
@@ -567,8 +628,9 @@ const ensureDocuments = async (context: Context, existing: ExistingDocument[]): 
 };
 
 // Makes sure the document has a ready index of the size (asking for it, which builds nothing that exists), and waits for it. One at
-// a time: the API lets an account have one build in progress. A build in progress or a full queue is waited out; the daily limits
-// stop the sweep (the client rejects). An index that fails is recorded and its size skipped.
+// a time: the API lets an account have a limited number of builds in progress. This route can only answer the "in progress" and
+// "index changed" 409s and the queue-full or database-down 503s, all of which clear on their own, so waiting on any of them is right;
+// the daily limits stop the sweep (the client rejects). An index that fails is recorded and its size skipped.
 const ensureIndex = async (context: Context, document: PreparedDocument, documentId: string, size: number): Promise<IndexRecord> => {
     const { client, options, sleep } = context;
     const poll = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;

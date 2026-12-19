@@ -1,5 +1,5 @@
 import { createServer } from "node:http";
-import type { RequestListener, Server, ServerResponse } from "node:http";
+import type { IncomingMessage, RequestListener, Server, ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -45,6 +45,28 @@ export const CASES: InventedCase[] = [
     { id: "q-alpha", indexPath: `data/eval-1000/${DOCUMENT_NAME}.json`, question: "What does the alpha station do for its visitors?", answerable: true, passages: [sentence("alpha", 3)] },
     { id: "q-bravo", indexPath: `data/eval-1000/${DOCUMENT_NAME}.json`, question: "What does the bravo lighthouse keep, and where does the charlie harbour keep it?", answerable: true, passages: [sentence("bravo", 1), sentence("charlie", 5)] },
     { id: "q-none", indexPath: `data/eval-1000/${DOCUMENT_NAME}.json`, question: "Who painted the moon last winter?", answerable: false, passages: [] }
+];
+
+// A second invented document, with other text than the first (so its content hash is another and the account may keep both), for the
+// tests of a sweep that uploads two documents. It has the same four keyword sections, with other nouns and other tails.
+const NOUNS_OF_SECOND: Record<(typeof KEYWORDS)[number], string> = { alpha: "pier", bravo: "ferry", charlie: "market", delta: "bakery" };
+const TAILS_OF_SECOND = [
+    "lowers a striped flag at dusk", "keeps a tin of biscuits for guests", "polishes its brass rails each morning", "rings a small gong at noon",
+    "waters a row of geraniums", "lends umbrellas to strangers", "weighs fresh bread on a wooden scale", "pins old timetables to a cork board",
+    "smells of tar and lemon"
+];
+
+// the n-th sentence of a section of the second document: 'The alpha pier lowers a striped flag at dusk.'
+export const secondSentence = (keyword: (typeof KEYWORDS)[number], position: number): string =>
+    `The ${keyword} ${NOUNS_OF_SECOND[keyword]} ${TAILS_OF_SECOND[(position + KEYWORDS.indexOf(keyword)) % TAILS_OF_SECOND.length]}.`;
+
+export const SECOND_DOCUMENT_TEXT = KEYWORDS.map((keyword) => TAILS_OF_SECOND.map((_, position) => secondSentence(keyword, position)).join(" ")).join("\n\n");
+
+export const SECOND_DOCUMENT_NAME = "tidelog";
+
+// one answerable case on the second document, with one passage
+export const SECOND_CASES: InventedCase[] = [
+    { id: "q-tide", indexPath: `data/eval-1000/${SECOND_DOCUMENT_NAME}.json`, question: "What does the alpha pier do at night?", answerable: true, passages: [secondSentence("alpha", 2)] }
 ];
 
 // the same cases with a type each: 'q-alpha' is direct, 'q-bravo' is two-passage (it has its two passages), 'q-none' is unanswerable
@@ -111,6 +133,8 @@ export const INSTALLED_MODELS = [{ name: "qwen3-embedding:0.6b", digest: "digest
 export interface RecordedRequest {
     method: string;
     url: string;
+    // the status of the answer, set when the answer has been written; null until then (and for a request that was cut off)
+    status: number | null;
 }
 
 export interface RecordingServer {
@@ -129,8 +153,24 @@ export interface RecordingServer {
     // when set, only the answers to the reference searches (those whose configuration is not the wide run's topK 30 and minScore 0) report
     // "vector" as the retrieval mode: a server that ran the wide search as asked and then another mode
     tamperWithReferenceSearchMode: boolean;
+    // when set, the server answers every POST /v1/documents itself, with this status and the body { message }, and the app never sees
+    // the upload: an API that refuses an upload for a reason of its own
+    refuseUploads: { status: number; message: string } | null;
+    // when set, the server answers every GET /v1/documents after the first `after` ones (1 when not given: only the preflight's list is
+    // answered by the app) itself, with this status and the body { message }: an API that stops listing the documents in the middle of
+    // a sweep
+    refuseLaterDocumentLists: { status: number; message: string; after?: number } | null;
+    // when set, the data.indexes.maxActivePerUser of the answer to GET /v1/configuration is replaced by this value: an API that reports
+    // a cap this harness cannot work with
+    reportMaxActivePerUser: number | null;
+    // called for each request as it arrives, after it is in `requests` and before the app sees it: a test uses it to release
+    // something it holds when the harness has made a number of requests
+    onRequest: ((request: RecordedRequest) => void) | null;
     close: () => Promise<void>;
 }
+
+const isUpload = (method: string | undefined, url: string | undefined): boolean => method === "POST" && url === "/v1/documents";
+const isDocumentList = (method: string | undefined, url: string | undefined): boolean => method === "GET" && /^\/v1\/documents(\?.*)?$/.test(url ?? "");
 
 // Replaces the body of the answer being written with what `change` makes of its text. The length header is worked out again, because
 // the new text need not have the length of the old one.
@@ -159,6 +199,16 @@ const onlyVectorMode = (text: string): string => {
         if (setting.key === "retrievalMode") {
             setting.allowed = ["vector"];
         }
+    }
+
+    return JSON.stringify(body);
+};
+
+const withMaxActivePerUser = (value: number) => (text: string): string => {
+    const body = JSON.parse(text) as { data?: { indexes?: { maxActivePerUser?: number } } };
+
+    if (body.data?.indexes !== undefined) {
+        body.data.indexes.maxActivePerUser = value;
     }
 
     return JSON.stringify(body);
@@ -198,14 +248,39 @@ export const startRecordingServer = async (app: RequestListener): Promise<Record
         reportOnlyVectorMode: false,
         tamperWithSearchMode: false,
         tamperWithReferenceSearchMode: false,
+        refuseUploads: null,
+        refuseLaterDocumentLists: null,
+        reportMaxActivePerUser: null,
+        onRequest: null,
         close: () => new Promise<void>((resolve) => {
             server.closeAllConnections();
             server.close(() => resolve());
         })
     };
 
+    const refuse = (req: IncomingMessage, res: ServerResponse, refusal: { status: number; message: string }): void => {
+        req.resume();
+        res.writeHead(refusal.status, { "Content-Type": "application/json" }).end(JSON.stringify({ message: refusal.message }));
+    };
+
     const server: Server = createServer((req, res) => {
-        requests.push({ method: req.method ?? "", url: req.url ?? "" });
+        const recorded: RecordedRequest = { method: req.method ?? "", url: req.url ?? "", status: null };
+
+        requests.push(recorded);
+        res.on("finish", () => {
+            recorded.status = res.statusCode;
+        });
+        recording.onRequest?.(recorded);
+
+        if (recording.refuseUploads !== null && isUpload(req.method, req.url)) {
+            refuse(req, res, recording.refuseUploads);
+            return;
+        }
+
+        if (recording.refuseLaterDocumentLists !== null && isDocumentList(req.method, req.url) && requests.filter((request) => isDocumentList(request.method, request.url)).length > (recording.refuseLaterDocumentLists.after ?? 1)) {
+            refuse(req, res, recording.refuseLaterDocumentLists);
+            return;
+        }
 
         const authorization = req.headers.authorization;
 
@@ -227,6 +302,10 @@ export const startRecordingServer = async (app: RequestListener): Promise<Record
 
         if (recording.reportOnlyVectorMode && req.method === "GET" && req.url === "/v1/configuration") {
             rewriteAnswer(res, onlyVectorMode);
+        }
+
+        if (recording.reportMaxActivePerUser !== null && req.method === "GET" && req.url === "/v1/configuration") {
+            rewriteAnswer(res, withMaxActivePerUser(recording.reportMaxActivePerUser));
         }
 
         if (recording.tamperWithSearchMode && req.method === "POST" && /^\/v1\/documents\/[^/]+\/search$/.test(req.url ?? "")) {

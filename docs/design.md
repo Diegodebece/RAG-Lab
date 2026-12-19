@@ -247,7 +247,7 @@ Changed on 2026-12-11 (question types, approved by the owner with the plan): a c
 - **Safety.** The loader refuses a case id with a control character (U+0000 to U+001F, U+007F to U+009F), naming the case by its position and never echoing the id; the orchestrator chose that class without asking, and the owner can reverse it.
 - **Charts.** The shape is meant for the playground analytics of layer 10 to read directly; no chart is built now.
 
-Decided on 2026-12-12 (E1 round 1, by the owner): the lab notebook (`docs/experiments/`, one entry per experiment and `leaderboard.md`) names the English sets by their file names, as this document does, and the Spanish sets only by neutral aliases (`es-multi`, 266 cases in 6 documents; `es-single`, 45 cases in 1 document). The mapping lives only in `RAG_LAB_DATA_DIR\eval\set-aliases.json`. Question ids of the Spanish sets stay out of the notebook too, because they name their documents. Found in the same round: the harness's upload step does not wait out a 409 from `MAX_ACTIVE_INDEX_BUILDS_PER_USER` (default 1) and its preflight does not check that cap, so a sweep that uploads two or more new documents stops at the second upload; until the harness is fixed, the owner raises that cap with the others.
+Decided on 2026-12-12 (E1 round 1, by the owner): the lab notebook (`docs/experiments/`, one entry per experiment and `leaderboard.md`) names the English sets by their file names, as this document does, and the Spanish sets only by neutral aliases (`es-multi`, 266 cases in 6 documents; `es-single`, 45 cases in 1 document). The mapping lives only in `RAG_LAB_DATA_DIR\eval\set-aliases.json`. Question ids of the Spanish sets stay out of the notebook too, because they name their documents. Found in the same round: the harness's upload step does not wait out a 409 from `MAX_ACTIVE_INDEX_BUILDS_PER_USER` (default 1) and its preflight does not check that cap, so a sweep that uploads two or more new documents stops at the second upload; until the harness was fixed, the owner raised that cap with the others. Fixed on 2026-12-18 (approved by the owner): before each upload of a document not found by content hash, the harness reads `GET /v1/documents`, counts the account's queued or indexing indexes (the API's own rule) and waits until the count is below the cap the preflight read, up to the build timeout; a 503 on an upload (the shared queue full, or the database down) is sent again by the API client three times and then stops the sweep (decision D6, kept by the owner after the audit, 2026-12-18), and every other answer than 202 stops the sweep at once with the server's message. The preflight still does not refuse on this cap, because waiting now works.
 
 Changed on 2026-12-17 (E1 round 2, the query instruction, approved by the owner with the plan): the harness gains `--retrieval-mode=<value>` (option `retrievalMode`, default `vector`).
 
@@ -500,7 +500,10 @@ The skills were copied from RAG Web unchanged, except for these changes:
 - with the byte cap on Ollama's answers (2026-12-18) the service skill gained: an external answer is read as a stream
   with a cap derived from the largest real answer plus a stated margin, counted on decompressed bytes; an over-cap
   `Content-Length` is refused before reading; the over-cap error never echoes the body and is re-thrown ahead of the
-  abort and connection mappings; error details read only what they keep.
+  abort and connection mappings; error details read only what they keep;
+- with the harness upload wait (2026-12-18) the structure skill's `src/eval/` rule gained: a step that a capacity cap
+  can refuse waits for room by reading the server's state before sending, and never resends a refused write (the client's
+  busy-retry of a 503 is not a resend of a refusal); a refusal that waiting cannot clear stops at once with the server's message.
 
 `CLAUDE.md` is RAG Web's standards with a RAG Lab section on top: the loops, the approval gates, GitHub, private
 data and the hooks.
