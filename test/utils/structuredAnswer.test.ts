@@ -21,14 +21,14 @@ const assertFailure = (raw: string, failure: string, given: Fragment[] = fragmen
 
 describe("interpretStructuredAnswer: a reply that keeps the contract", () => {
     it("returns the trimmed answer when it is answerable and correctly cited", () => {
-        assert.deepEqual(interpretStructuredAnswer(answerable("  221B Baker Street [F1].  "), fragments, "en"), { ok: true, answer: "221B Baker Street [F1]." });
+        assert.deepEqual(interpretStructuredAnswer(answerable("  221B Baker Street [F1].  "), fragments, "en"), { ok: true, answer: "221B Baker Street [F1].", removed: 0 });
     });
 
     it("answerable false gives the fallback of the language", () => {
         for (const language of ["en", "es"] as const) {
             assert.deepEqual(
                 interpretStructuredAnswer(reply({ answerable: false, answer: "" }), fragments, language),
-                { ok: true, answer: INSUFFICIENT_EVIDENCE_ANSWERS[language] }
+                { ok: true, answer: INSUFFICIENT_EVIDENCE_ANSWERS[language], removed: 0 }
             );
         }
     });
@@ -36,14 +36,14 @@ describe("interpretStructuredAnswer: a reply that keeps the contract", () => {
     it("answerable false ignores whatever the answer field says", () => {
         assert.deepEqual(
             interpretStructuredAnswer(reply({ answerable: false, answer: "SECRET-MARKER [F9]" }), fragments, "en"),
-            { ok: true, answer: INSUFFICIENT_EVIDENCE_ANSWERS.en }
+            { ok: true, answer: INSUFFICIENT_EVIDENCE_ANSWERS.en, removed: 0 }
         );
     });
 
     it("returns a Spanish answer that is correctly cited", () => {
         assert.deepEqual(
             interpretStructuredAnswer(answerable("En el 221B de Baker Street [F1]."), fragments, "es"),
-            { ok: true, answer: "En el 221B de Baker Street [F1]." }
+            { ok: true, answer: "En el 221B de Baker Street [F1].", removed: 0 }
         );
     });
 
@@ -52,7 +52,7 @@ describe("interpretStructuredAnswer: a reply that keeps the contract", () => {
 
         assert.deepEqual(
             interpretStructuredAnswer(answerable("Press F5 to refresh the page [F1]."), keyFragments, "en"),
-            { ok: true, answer: "Press F5 to refresh the page [F1]." }
+            { ok: true, answer: "Press F5 to refresh the page [F1].", removed: 0 }
         );
     });
 
@@ -61,8 +61,42 @@ describe("interpretStructuredAnswer: a reply that keeps the contract", () => {
 
         assert.deepEqual(
             interpretStructuredAnswer(answerable("Pull the F9 lever [F1]."), hidden, "en"),
-            { ok: true, answer: "Pull the F9 lever [F1]." }
+            { ok: true, answer: "Pull the F9 lever [F1].", removed: 0 }
         );
+    });
+});
+
+// Decision D12: the parsed answer is filtered after JSON.parse, before the empty, fallback and citation checks, and the code
+// points removed are counted. Invisible characters are built from numbers, so that this file holds none.
+describe("interpretStructuredAnswer: the invisible characters of the answer", () => {
+    const ZERO_WIDTH_SPACE = String.fromCodePoint(0x200b);
+    const OVERRIDE = String.fromCodePoint(0x202e);
+    const TAG_A = String.fromCodePoint(0xe0041);
+
+    it("removes them from the answer and reports how many code points, whether the reply holds them literally or as JSON escapes", () => {
+        const literal = answerable(`221B${ZERO_WIDTH_SPACE} Baker ${TAG_A}Street [F1].${OVERRIDE}`);
+        // the JSON escape of a character, written with a double backslash: the reply holds six ASCII characters
+        const escaped = "{\"answerable\":true,\"answer\":\"221B\\u200b Baker \\udb40\\udc41Street [F1].\\u202e\"}";
+
+        for (const raw of [literal, escaped]) {
+            assert.deepEqual(interpretStructuredAnswer(raw, fragments, "en"), { ok: true, answer: "221B Baker Street [F1].", removed: 3 }, raw);
+        }
+    });
+
+    it("filters before the citation check: an id split by a hidden character counts, and a hidden one does not hide an invented id", () => {
+        assert.deepEqual(interpretStructuredAnswer(answerable(`Baker Street [F${ZERO_WIDTH_SPACE}1].`), fragments, "en"), { ok: true, answer: "Baker Street [F1].", removed: 1 });
+        assertFailure(answerable(`Baker Street [F1], see F${ZERO_WIDTH_SPACE}9.`), "invalid_citations");
+    });
+
+    it("filters before the fallback check: a fallback sentence with a hidden character inside is empty_answer", () => {
+        const [first, ...rest] = INSUFFICIENT_EVIDENCE_ANSWERS.en.split(" ");
+
+        assertFailure(answerable(`${first}${ZERO_WIDTH_SPACE} ${rest.join(" ")}`), "empty_answer");
+    });
+
+    it("gives empty_answer to an answer made only of invisible characters", () => {
+        assertFailure(answerable(`${ZERO_WIDTH_SPACE}${OVERRIDE}${TAG_A}`), "empty_answer");
+        assertFailure(answerable(` ${ZERO_WIDTH_SPACE} `), "empty_answer");
     });
 });
 

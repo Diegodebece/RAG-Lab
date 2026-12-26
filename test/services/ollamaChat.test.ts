@@ -106,6 +106,102 @@ const without = (field: string): Record<string, unknown> => {
     return answer;
 };
 
+// loadChatModelService (layer 6, decision D8): an empty chat that loads the model with the fixed options of an answer, so the first
+// question does not wait for the load and no other context size makes Ollama load the model again. Not async on purpose, as
+// callChat below.
+const callLoad = ({ timeoutMs = 2000, signal }: { timeoutMs?: number; signal?: AbortSignal } = {}): Promise<void> => {
+    const load = (service as Record<string, unknown>).loadChatModelService;
+
+    assert.equal(typeof load, "function", "loadChatModelService is not exported by ollama.service.ts yet");
+
+    return (load as (model: string, options: { timeoutMs: number; signal?: AbortSignal }) => Promise<void>)(MODEL, { timeoutMs, ...(signal === undefined ? {} : { signal }) });
+};
+
+// Ollama's answer to a load: no counts and no durations
+const loadAnswer = (overrides: Record<string, unknown> = {}): Record<string, unknown> => ({
+    model: BODY_MARKER,
+    created_at: "2026-01-01T00:00:00Z",
+    message: { role: "assistant", content: "" },
+    done: true,
+    done_reason: "load",
+    ...overrides
+});
+
+describe("loadChatModelService", () => {
+    it("sends POST /api/chat with the model, no messages and the fixed values of an answer: seed 42, num_ctx 8192, think false, no format, tools or keep_alive", { timeout: 5000 }, async () => {
+        fake.requests.splice(0);
+        fake.respond("/api/chat", chat());
+
+        assert.equal(await callLoad(), undefined, "it accepts done true with done_reason load, with no counts or durations");
+
+        assert.deepEqual(fake.requests.map((entry) => [entry.method, entry.path]), [["POST", "/api/chat"]]);
+        const body = fake.requests[0].body as Record<string, unknown> & { options: Record<string, unknown> };
+        assert.equal(body.model, MODEL);
+        assert.deepEqual(body.messages, []);
+        assert.equal(body.stream, false);
+        assert.equal(body.think, false);
+        assert.deepEqual([body.options.seed, body.options.num_ctx], [42, 8192]);
+        assert.deepEqual(Object.keys(body).filter((key) => !["model", "messages", "stream", "think", "options", "truncate", "shift"].includes(key)), []);
+    });
+
+    it("refuses as malformed every answer that is not done true with done_reason load, with no word of the body", { timeout: 10_000 }, async () => {
+        const wrong: Record<string, FakeOllamaHandler> = {
+            "done_reason stop": jsonBody(loadAnswer({ done_reason: "stop" })),
+            "no done_reason": jsonBody(loadAnswer({ done_reason: undefined })),
+            "done false": jsonBody(loadAnswer({ done: false })),
+            "done missing": jsonBody(loadAnswer({ done: undefined })),
+            "done a text": jsonBody(loadAnswer({ done: "true" })),
+            "null": jsonBody(null),
+            "not JSON": sizedBody(`<html>${BODY_MARKER}</html>`)
+        };
+
+        for (const [label, handler] of Object.entries(wrong)) {
+            fake.respond("/api/chat", handler);
+
+            const error = await failureOf(callLoad());
+
+            assert.ok(error instanceof MalformedModelAnswerError, `${label}: ${describeError(error)}`);
+            assert.ok(!describeError(error).includes(BODY_MARKER), `${label}: the body is in the message`);
+        }
+    });
+
+    it("fails like every other call: a 500 is a plain Error and a dropped connection is ModelUnavailableError", { timeout: 10_000 }, async () => {
+        fake.respond("/api/chat", httpError(500));
+        const refused = await failureOf(callLoad());
+        assert.ok(isPlainError(refused), describeError(refused));
+
+        fake.respond("/api/chat", dropConnection);
+        const dropped = await failureOf(callLoad());
+        assert.ok(dropped instanceof ModelUnavailableError, describeError(dropped));
+    });
+
+    it("gives up after its timeoutMs with the 504, and closes the request", { timeout: 10_000 }, async () => {
+        const held = holdRequest();
+        fake.respond("/api/chat", held.handler);
+
+        const error = await failureOf(callLoad({ timeoutMs: 200 }));
+
+        assert.ok(error instanceof AppError && error.status === 504, describeError(error));
+        await closedWithin(held, 5000);
+    });
+
+    it("is cancelled by its signal: the model server sees the request closed, and an aborted signal sends nothing", { timeout: 10_000 }, async () => {
+        const held = holdRequest();
+        fake.respond("/api/chat", held.handler);
+        const controller = new AbortController();
+        const pending = failureOf(callLoad({ signal: controller.signal, timeoutMs: 8000 }));
+        await held.arrived;
+        controller.abort();
+
+        assert.ok(await pending instanceof RequestCancelledError);
+        await closedWithin(held, 5000);
+
+        fake.requests.splice(0);
+        assert.ok(await failureOf(callLoad({ signal: controller.signal })) instanceof RequestCancelledError);
+        assert.deepEqual(fake.requests, []);
+    });
+});
+
 describe("chatService: the request", () => {
     it("sends POST /api/chat with exactly the model, the messages, stream false, think false, the options with seed 42 and num_ctx 8192, truncate false and shift false: no tools, keep_alive or format", { timeout: 5000 }, async () => {
         fake.respond("/api/chat", chat());
