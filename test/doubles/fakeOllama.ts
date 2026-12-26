@@ -392,6 +392,111 @@ export const embeddings = (options: EmbeddingsOptions = {}): FakeOllamaHandler =
 export const embeddingsFor = (vectors: Record<string, number[]>, options: EmbeddingsOptions = {}): FakeOllamaHandler =>
     embeddings({ ...options, vectors });
 
+// The body of a chat request, as far as the double reads it. The whole body is in fake.requests.
+export interface FakeChatRequest {
+    model?: unknown;
+    messages: { role: string; content: string }[];
+    [field: string]: unknown;
+}
+
+// The times of a chat answer, in nanoseconds, under the names Ollama gives them.
+export interface FakeChatDurations {
+    total_duration?: number;
+    load_duration?: number;
+    prompt_eval_duration?: number;
+    eval_duration?: number;
+}
+
+export interface ChatOptions {
+    // the content of the answer, or what to say according to the request
+    content?: string | ((body: FakeChatRequest) => string);
+    // the answer reports this prompt_eval_count instead of the sum of fakeTokenCount of the message contents
+    promptTokens?: number;
+    // the answer reports this eval_count instead of fakeTokenCount of the content
+    evalTokens?: number;
+    // done_reason, "stop" unless the test says otherwise
+    doneReason?: string;
+    // done, true unless the test says otherwise
+    done?: boolean;
+    // top-level fields left out of the answer
+    omit?: string[];
+    // a message.thinking next to the content, as a model that thinks sends it
+    thinking?: string;
+    // some of the times of the answer
+    durationsNs?: FakeChatDurations;
+    // runs after the request arrived and before the answer is sent
+    beforeAnswer?: (body: FakeChatRequest) => Promise<void> | void;
+    // as in embeddings: a `pad` field (it starts with PAD_MARKER) so that the whole body is this many bytes
+    padToBytes?: number;
+    // sends the body in chunks with no Content-Length; an answer with padToBytes declares its exact length unless this is true
+    chunked?: boolean;
+}
+
+export const CHAT_CONTENT = "The answer [F1].";
+
+const DEFAULT_CHAT_DURATIONS: Required<FakeChatDurations> = {
+    total_duration: 1_500_000_000,
+    load_duration: 5_000_000,
+    prompt_eval_duration: 200_000_000,
+    eval_duration: 900_000_000
+};
+
+const isChatRequest = (body: unknown): body is FakeChatRequest =>
+    typeof body === "object" && body !== null && "messages" in body && Array.isArray(body.messages);
+
+// The chat endpoint (POST /api/chat, stream false). An empty list of messages is answered the way Ollama answers a request
+// that only loads the model: an empty content, done_reason "load", and no counts or durations.
+export const chat = (options: ChatOptions = {}): FakeOllamaHandler => (req, res, body) => {
+    if (!isChatRequest(body)) {
+        res.writeHead(400, { "Content-Type": "application/json" }).end(JSON.stringify({ error: "messages must be a list" }));
+        return;
+    }
+
+    void (async () => {
+        await options.beforeAnswer?.(body);
+
+        const head = { model: body.model, created_at: "2026-01-01T00:00:00.000000Z" };
+
+        if (body.messages.length === 0) {
+            res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ ...head, message: { role: "assistant", content: "" }, done: true, done_reason: "load" }));
+            return;
+        }
+
+        const content = typeof options.content === "function" ? options.content(body) : options.content ?? CHAT_CONTENT;
+        const durations = { ...DEFAULT_CHAT_DURATIONS, ...options.durationsNs };
+        const answer: Record<string, unknown> = {
+            ...head,
+            message: { role: "assistant", content, ...(options.thinking === undefined ? {} : { thinking: options.thinking }) },
+            done: options.done ?? true,
+            done_reason: options.doneReason ?? "stop",
+            total_duration: durations.total_duration,
+            load_duration: durations.load_duration,
+            prompt_eval_count: options.promptTokens ?? body.messages.reduce((sum, message) => sum + fakeTokenCount(message.content), 0),
+            prompt_eval_duration: durations.prompt_eval_duration,
+            eval_count: options.evalTokens ?? fakeTokenCount(content),
+            eval_duration: durations.eval_duration
+        };
+
+        for (const field of options.omit ?? []) {
+            delete answer[field];
+        }
+
+        if (options.padToBytes !== undefined) {
+            const withoutPad = Buffer.byteLength(JSON.stringify({ ...answer, pad: "" }));
+            const padLength = Math.max(PAD_MARKER.length, options.padToBytes - withoutPad);
+
+            answer.pad = PAD_MARKER + "p".repeat(padLength - PAD_MARKER.length);
+        }
+
+        if (options.padToBytes !== undefined || options.chunked) {
+            sizedBody(JSON.stringify(answer), { contentLength: !options.chunked })(req, res, body);
+            return;
+        }
+
+        res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify(answer));
+    })();
+};
+
 // Waits until the double has received this many requests to the path (or more), failing instead of waiting for ever.
 export const waitForRequests = async (fake: FakeOllama, path: string, count: number, timeoutMs = 10_000): Promise<void> => {
     const deadline = Date.now() + timeoutMs;

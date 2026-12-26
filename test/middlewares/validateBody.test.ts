@@ -5,6 +5,7 @@ import request from "supertest";
 import Joi from "joi";
 import { validateBodyMiddleware } from "../../src/v1/middlewares/validateBody.middleware.js";
 import { errorMiddleware } from "../../src/v1/middlewares/error.middleware.js";
+import { assertDetails } from "../configurationFixtures.js";
 
 const schema = Joi.object({
     name: Joi.string().trim().required().messages({ "any.required": "Name is required" }),
@@ -42,6 +43,29 @@ describe("validateBodyMiddleware", () => {
 
         assert.equal(response.status, 400);
         assert.deepEqual(response.body.details, ["\"role\" is not allowed"]);
+    });
+
+    // a key of a body may be many thousands of characters long, and must not become an answer of the same size
+    it("cuts an unknown key in a detail to its first 64 characters and an ellipsis", async () => {
+        const response = await request(buildApp()).post("/people").send({ name: "Ana", ["k".repeat(10_000)]: 1 });
+
+        assert.equal(response.status, 400);
+        assert.equal(response.body.message, "Validation error");
+        assertDetails(response.body.details, [`"${"k".repeat(64)}${String.fromCodePoint(0x2026)}" is not allowed`]);
+    });
+
+    it("repeats an unknown key of exactly 64 characters whole", async () => {
+        const response = await request(buildApp()).post("/people").send({ name: "Ana", ["k".repeat(64)]: 1 });
+
+        assert.deepEqual(response.body.details, [`"${"k".repeat(64)}" is not allowed`]);
+    });
+
+    it("counts the 64 characters as code points, so a surrogate pair is never cut in half", async () => {
+        const face = String.fromCodePoint(0x1f600);
+
+        const response = await request(buildApp()).post("/people").send({ name: "Ana", [`a${face.repeat(100)}`]: 1 });
+
+        assert.deepEqual(response.body.details, [`"a${face.repeat(63)}${String.fromCodePoint(0x2026)}" is not allowed`]);
     });
 
     it("rejects a request without a body instead of letting it reach the controller", async () => {

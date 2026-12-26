@@ -198,6 +198,77 @@ describe("toRetrievalSnapshot", () => {
     });
 });
 
+// An answer runs with all eleven settings, and also with values that are not settings: the context size, the seed, thinking
+// off and which prompt texts were used. They are stored in `fixed`, so a run says everything it was made with.
+const FIXED = { numCtx: 8192, seed: 42, think: false, promptId: "answer-prompt-v1" };
+
+const answerSnapshotOf = (changes: Record<string, string | number> = {}) => {
+    assert.equal(typeof snapshotModule.toAnswerSnapshot, "function", "toAnswerSnapshot is not exported by configurationSnapshot.util.ts yet");
+
+    return snapshotModule.toAnswerSnapshot(fullSnapshot(changes) as never) as unknown as
+        { kind: string; version: number; settings: Record<string, unknown>; fixed: Record<string, unknown> };
+};
+
+describe("toAnswerSnapshot", () => {
+    it("holds kind 'answer', version 1, all eleven settings and fixed {numCtx 8192, seed 42, think false, promptId}", () => {
+        const answer = answerSnapshotOf({ topK: 5, temperature: 0.7, answerMode: "structured" });
+
+        assert.deepEqual(answer, {
+            kind: "answer",
+            version: 1,
+            settings: { ...DEFAULT_SETTINGS, topK: 5, temperature: 0.7, answerMode: "structured" },
+            fixed: FIXED
+        });
+    });
+
+    it("copies exactly the eleven settings: a key that is not a setting is not carried", () => {
+        const answer = answerSnapshotOf({ extra: "value" });
+
+        assert.deepEqual(Object.keys(answer.settings).sort(), Object.keys(DEFAULT_SETTINGS).sort());
+    });
+
+    it("is frozen, with its settings and its fixed values", () => {
+        const answer = answerSnapshotOf();
+
+        assert.ok(Object.isFrozen(answer), "the snapshot");
+        assert.ok(Object.isFrozen(answer.settings), "its settings");
+        assert.ok(Object.isFrozen(answer.fixed), "its fixed values");
+        assert.throws(() => { answer.settings.temperature = 1; }, TypeError);
+        assert.throws(() => { answer.fixed.seed = 7; }, TypeError);
+        assert.throws(() => { answer.kind = "retrieval"; }, TypeError);
+    });
+
+    it("has a hash that differs from the resolve hash and from the retrieval run's hash for the same settings", () => {
+        const answerHash = hashSnapshotText(toCanonicalJson(answerSnapshotOf()));
+        const retrievalHash = hashSnapshotText(toCanonicalJson(snapshotModule.toRetrievalSnapshot(fullSnapshot() as never)));
+
+        assert.notEqual(answerHash, DEFAULT_SNAPSHOT_HASH, "the resolve hash");
+        assert.notEqual(answerHash, retrievalHash);
+    });
+
+    it("comes with the frozen request values of an answer in answers.config: ANSWER_FIXED and the constants it is made of", async () => {
+        const config = await import("../../src/v1/config/answers.config.js");
+
+        assert.deepEqual(config.ANSWER_FIXED, FIXED);
+        assert.ok(Object.isFrozen(config.ANSWER_FIXED));
+        assert.deepEqual(
+            [config.ANSWER_NUM_CTX, config.ANSWER_SEED, config.ANSWER_THINK, config.STRUCTURED_ANSWER_FORMAT, config.ANSWER_PROMPT_ID],
+            [8192, 42, false, "json", "answer-prompt-v1"]
+        );
+    });
+});
+
+// Layer 6 adds a second kind of snapshot and must change nothing of the first: a search stored before it and one stored after
+// it, with the same settings, have the same text and the same hash.
+describe("the retrieval snapshot after layer 6", () => {
+    it("has its canonical JSON and its hash pinned to literals", () => {
+        const text = toCanonicalJson(snapshotModule.toRetrievalSnapshot(fullSnapshot() as never));
+
+        assert.equal(text, "{\"kind\":\"retrieval\",\"settings\":{\"chunkSize\":1000,\"embeddingModel\":\"qwen3-embedding:0.6b\",\"minScore\":0.3,\"neighborWindow\":1,\"retrievalMode\":\"vector\",\"topK\":3},\"version\":1}");
+        assert.equal(hashSnapshotText(text), "69851ed3c5d61c574f7e2731b0ac96516b3efa040e402ff137686448dae311eb");
+    });
+});
+
 describe("freezeSnapshot", () => {
     it("freezes the snapshot and its settings, so assigning a setting throws a TypeError", () => {
         const frozen = freezeSnapshot({ version: 1, settings: { ...DEFAULT_SETTINGS } } as never);

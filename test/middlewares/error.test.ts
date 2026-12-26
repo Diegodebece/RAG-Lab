@@ -41,6 +41,23 @@ describe("errorMiddleware", () => {
         assert.deepEqual(Object.keys(response.body), ["message"]);
     });
 
+    // body-parser marks its own message as safe to show, and that message quotes the body: the question of a user, or a text of
+    // a document, would come back in the error
+    it("answers malformed JSON with a fixed message that repeats no part of the body", async (t) => {
+        const logged = t.mock.method(console, "error", () => {});
+        // JSON that breaks in the middle, and a body that does not even start like JSON
+        const bodies = ["{\"a\": SECRET-MARKER}", "{\"question\": \"SECRET-MARKER\", ", "SECRET-MARKER"];
+
+        for (const body of bodies) {
+            const response = await request(buildApp()).post("/echo").set("Content-Type", "application/json").send(body);
+
+            assert.equal(response.status, 400, body);
+            assert.deepEqual(response.body, { message: "The request body is not valid JSON" }, body);
+        }
+
+        assert.equal(logged.mock.callCount(), 0);
+    });
+
     it("answers a library error with a 4xx status as a client error, with a generic message when it is not marked safe", async (t) => {
         const logged = t.mock.method(console, "error", () => {});
         // what the router passes on when it cannot decode a percent-encoded path parameter
