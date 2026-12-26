@@ -14,6 +14,10 @@ export const OLLAMA_TIMEOUT_MS = readIntegerSetting("OLLAMA_TIMEOUT_MS", 120_000
 // (PostgreSQL integer, 2 ** 31 - 1). A larger count would be refused by the database after the work was done.
 export const MAX_REPORTED_TOKENS = 2_147_483_647;
 
+// The longest time an answer of Ollama may report, in nanoseconds: one hour, the most the timing columns that store it in
+// milliseconds take. A longer one would be refused by the database after the work was done.
+export const MAX_REPORTED_DURATION_NS = 3_600_000_000_000;
+
 // The most bytes the API reads from the body of one answer of Ollama. It is a security bound, not a setting: it is derived
 // from the size of a full batch of vectors (it cannot be changed from .env), so a model server that is broken or taken over
 // cannot make the API hold an answer of any size in memory. A body over it is a MalformedModelAnswerError.
@@ -29,7 +33,9 @@ const VECTOR_LIST_FRAMING_BYTES = 2;
 const OTHER_FIELDS_BYTES = 4096;
 // The margin: a proxy that indents the JSON, numbers written as float64, new fields in a later version of Ollama
 const ANSWER_MARGIN = 2;
-// The answer to a full batch (EMBEDDING_BATCH_SIZE texts, the most the wrapper sends at once): 479,296 bytes
+// The answer to a full batch (EMBEDDING_BATCH_SIZE texts, the most the wrapper sends at once): 479,296 bytes.
+// A chat answer is read with the same limit: with at most 1024 tokens (the cap of maxTokens) it is about 468 bytes per token
+// after JSON escaping, far more than text takes; an answer over it is malformed like any other.
 export const MAX_OLLAMA_ANSWER_BYTES = ANSWER_MARGIN
     * (EMBEDDING_BATCH_SIZE * (EMBEDDING_DIMENSIONS * LONGEST_NUMBER_BYTES + VECTOR_FRAMING_BYTES) + VECTOR_LIST_FRAMING_BYTES + OTHER_FIELDS_BYTES);
 

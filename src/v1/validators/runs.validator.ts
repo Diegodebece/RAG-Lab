@@ -3,6 +3,7 @@ import { RETRIEVAL_SETTING_KEYS, SETTING_CAPS, SETTING_KEYS } from "../config/co
 import { QUESTION_MAX_CHARACTERS } from "../config/limits.config.js";
 import type { RetrievalSettings } from "../types/runs.type.js";
 import { profileIdRule, settingsSchema } from "./configuration.validator.js";
+import type { SettingsInput } from "./configuration.validator.js";
 
 // The body of a search: the question, the profile to start from and the settings that win over it. A search runs with the six
 // retrieval settings; the five answer settings do not apply to it, and a search never accepts a setting and ignores it, so they are
@@ -23,14 +24,29 @@ const searchOverridesSchema = ANSWER_SETTING_KEYS.reduce(
     settingsSchema
 );
 
+// the question rule of RAG Web, with its messages: trimmed before it is counted, so the limit is on the trimmed question (an instructed mode embeds the instruction plus that question)
+const questionRule = Joi.string().trim().min(1).max(QUESTION_MAX_CHARACTERS).required().messages({
+    "string.base": "Question must be a string",
+    "string.empty": "Question cannot be empty",
+    "string.max": "Question cannot have more than {#limit} characters",
+    "any.required": "Question is required"
+});
+
 export const searchDocumentSchema = Joi.object<SearchDocumentInput>({
-    // the question rule of RAG Web, with its messages: trimmed before it is counted, so the limit is on the trimmed question (an instructed mode embeds the instruction plus that question)
-    question: Joi.string().trim().min(1).max(QUESTION_MAX_CHARACTERS).required().messages({
-        "string.base": "Question must be a string",
-        "string.empty": "Question cannot be empty",
-        "string.max": "Question cannot have more than {#limit} characters",
-        "any.required": "Question is required"
-    }),
+    question: questionRule,
     profileId: profileIdRule,
     overrides: searchOverridesSchema
+});
+
+// The body of an answer: the same question and profile, and any of the eleven settings, all of which apply to an answer.
+export interface AskDocumentInput {
+    question: string;
+    profileId?: string;
+    overrides?: SettingsInput;
+}
+
+export const askDocumentSchema = Joi.object<AskDocumentInput>({
+    question: questionRule,
+    profileId: profileIdRule,
+    overrides: settingsSchema
 });

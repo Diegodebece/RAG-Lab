@@ -1,8 +1,9 @@
 import type { RETRIEVAL_SETTING_KEYS } from "../config/configuration.config.js";
 import type { ConfigurationSettings } from "./configuration.type.js";
 
-// the kinds of run and their statuses; layer 6 adds the answer kind with its own migration
-export type RunKind = "retrieval";
+// the kinds of run: a search (retrieval only) and an answer
+export type RunKind = "retrieval" | "answer";
+// the statuses of a search; those of an answer are AnswerStatus (answers.type.ts)
 export type RunStatus = "matched" | "no_match";
 
 // the six settings a search runs with: the five answer settings do not apply to it
@@ -36,7 +37,7 @@ export interface RunTimings {
 // the response of a search: the run as stored, plus the fragments (their text is never stored)
 export interface RetrievalRun {
     id: string;
-    kind: RunKind;
+    kind: Extract<RunKind, "retrieval">;
     status: RunStatus;
     documentId: string;
     indexId: string;
