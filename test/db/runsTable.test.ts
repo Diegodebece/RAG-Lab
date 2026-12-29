@@ -399,6 +399,25 @@ describe("the runs table: what it refuses of an answer run", () => {
         assert.equal(await count(), 3);
     });
 
+    // a row that is wrong in its status only: the other checks take it, so the status check is what refuses it
+    it("refuses an answer run with status matched by runs_status_check, on a row every other check accepts", async () => {
+        const userId = await seedUser("ana@example.com");
+
+        assert.equal(await constraintOf({ ...answerRow(userId, "insufficient_evidence"), status: "matched" }), "runs_status_check");
+        assert.equal(await count(), 0);
+    });
+
+    // no row can break runs_kind_check alone (status and columns are checked by kind), so its definition is read
+    it("defines runs_kind_check as the kinds retrieval and answer and no other", async () => {
+        const { rows } = await ownerPool.query<{ definition: string }>(
+            "SELECT pg_get_constraintdef(oid) AS definition FROM pg_constraint WHERE conrelid = 'public.runs'::regclass AND conname = 'runs_kind_check'"
+        );
+
+        assert.equal(rows.length, 1);
+        assert.match(rows[0].definition, /^CHECK \(\(kind = ANY \(ARRAY\[/);
+        assert.deepEqual([...rows[0].definition.matchAll(/'([^']*)'/g)].map((match) => match[1]), ["retrieval", "answer"]);
+    });
+
     for (const status of ["answered", "insufficient_evidence"] as const) {
         for (const column of [...CHAT_COLUMNS, "citations"]) {
             it(`refuses an ${status} run whose ${column} is NULL (23514)`, async () => {

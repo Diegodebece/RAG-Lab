@@ -391,15 +391,18 @@ describe("chatService: when Ollama cannot be used", () => {
         }
     });
 
-    it("cancels the body of an error answer unread: it hangs up at once on a body held open", { timeout: 10_000 }, async () => {
-        for (const status of [400, 500]) {
+    // a chat's 400 is the one error body that is read (see "a 400 that says the prompt does not fit" below)
+    it("cancels the body of an error answer of a chat unread, for every status but 400: it hangs up at once on a body held open", { timeout: 10_000 }, async () => {
+        for (const status of [404, 413, 422, 500, 503]) {
             const held = bodyThenSilence("{\"error\":\"", { status });
             fake.respond("/api/chat", held.handler);
+            const startedAt = Date.now();
 
-            // a timeout of 30 s: only giving up on the body can close the connection within the 2 s below
+            // a timeout of 30 s: only giving up on the body can close the connection
             const error = await failureOf(callChat({ timeoutMs: 30_000 }));
 
             assert.ok(isPlainError(error), describeError(error));
+            assert.ok(Date.now() - startedAt < 800, `status ${status}: it took ${Date.now() - startedAt} ms, so the body was waited for`);
             await closedWithin(held, 2000);
         }
     });
@@ -421,6 +424,183 @@ describe("chatService: when Ollama cannot be used", () => {
         fake.respond("/api/chat", httpError(204));
 
         await assert.rejects(callChat(), (error: unknown) => error instanceof MalformedModelAnswerError);
+    });
+});
+
+// The one bounded exception to "the body of a POST's error answer is cancelled unread" (audit finding F1): a chat's 400 is read,
+// at most 800 bytes for at most about 1 s, to tell a prompt that does not fit the context from every other refusal. Nothing of the
+// body ever leaves the wrapper.
+describe("chatService: a 400 that says the prompt does not fit the context", () => {
+    // what Ollama answers, word for word
+    const OVERFLOW_TEXT = "request (13518 tokens) exceeds the available context size (8192 tokens), try increasing it";
+    const PLAIN_MESSAGE = "Ollama answered HTTP 400";
+
+    // loaded by the tests that need it, so a missing module fails those tests and not the file
+    const overflowClass = async () => (await import("../../src/v1/utils/modelContextOverflowError.util.js")).ModelContextOverflowError;
+
+    const sleep = (milliseconds: number) => new Promise((resolve) => setTimeout(resolve, milliseconds));
+
+    const refuseWith = (body: string, status = 400): void => {
+        fake.respond("/api/chat", sizedBody(body, { status, contentLength: true }));
+    };
+
+    // a body of exactly this many bytes whose error text matches
+    const bodyOfBytes = (bytes: number): string => {
+        const empty = JSON.stringify({ error: "context size", pad: "" });
+
+        return JSON.stringify({ error: "context size", pad: "x".repeat(bytes - Buffer.byteLength(empty)) });
+    };
+
+    const assertPlain400 = (error: unknown, label: string): void => {
+        assert.ok(isPlainError(error) && !(error instanceof MalformedModelAnswerError), `${label}: ${describeError(error)}`);
+        assert.equal((error as Error).message, PLAIN_MESSAGE, label);
+    };
+
+    it("throws ModelContextOverflowError, a 400 AppError with a fixed message naming the four settings to lower and nothing of the body", { timeout: 10_000 }, async () => {
+        refuseWith(JSON.stringify({ error: OVERFLOW_TEXT, trace: BODY_MARKER }));
+        const first = await failureOf(callChat());
+        refuseWith(JSON.stringify({ error: "the prompt is larger than the Context Size" }));
+        const second = await failureOf(callChat());
+        const ModelContextOverflowError = await overflowClass();
+
+        assert.ok(first instanceof ModelContextOverflowError, describeError(first));
+        assert.ok(first instanceof AppError);
+        assert.equal(first.status, 400);
+        assert.equal(first.name, "ModelContextOverflowError");
+
+        for (const word of [/context/i, /topK/, /neighborWindow/, /chunkSize/, /maxTokens/]) {
+            assert.match(first.message, word);
+        }
+
+        for (const fromBody of ["13518", BODY_MARKER, "try increasing"]) {
+            assert.ok(!`${first.message} ${JSON.stringify(first)} ${first.stack}`.includes(fromBody), `the error holds "${fromBody}" of the body`);
+        }
+
+        assert.ok(second instanceof ModelContextOverflowError, `the match ignores case: ${describeError(second)}`);
+        assert.equal((second as Error).message, (first as Error).message, "the message is fixed");
+    });
+
+    it("reads a body of exactly 800 bytes", { timeout: 10_000 }, async () => {
+        refuseWith(bodyOfBytes(800));
+        const error = await failureOf(callChat());
+
+        assert.ok(error instanceof (await overflowClass()), describeError(error));
+    });
+
+    it("reads a body that arrives in two pieces, a little apart", { timeout: 10_000 }, async () => {
+        fake.respond("/api/chat", (req, res) => {
+            res.on("error", () => {});
+            res.writeHead(400, { "Content-Type": "application/json" });
+            res.write("{\"error\":\"exceeds the available context ");
+            setTimeout(() => res.end("size\"}"), 150);
+        });
+
+        const error = await failureOf(callChat({ timeoutMs: 5000 }));
+
+        assert.ok(error instanceof (await overflowClass()), describeError(error));
+    });
+
+    it("keeps the plain Error, with no text of the body, for every other 400 body", { timeout: 10_000 }, async () => {
+        const others: Record<string, string> = {
+            "another text": JSON.stringify({ error: `${BODY_MARKER}: invalid option` }),
+            "context_size, not the two words": JSON.stringify({ error: "context_size is invalid" }),
+            "not JSON": `${BODY_MARKER} exceeds the available context size`,
+            "a JSON string": JSON.stringify("context size"),
+            "a list": JSON.stringify([{ error: "context size" }]),
+            "null": "null",
+            "no error field": JSON.stringify({ message: "context size" }),
+            "error an object": JSON.stringify({ error: { message: "context size" } }),
+            "error a list": JSON.stringify({ error: ["context size"] }),
+            "empty": ""
+        };
+
+        for (const [label, body] of Object.entries(others)) {
+            refuseWith(body);
+            assertPlain400(await failureOf(callChat()), label);
+        }
+    });
+
+    it("keeps the plain Error for a body over 800 bytes, also when its first 800 bytes are a matching JSON, declared or chunked", { timeout: 10_000 }, async () => {
+        const large: Record<string, string> = {
+            "801 bytes": bodyOfBytes(801),
+            "a matching JSON followed by spaces": `${JSON.stringify({ error: "context size" })}${" ".repeat(900)}`
+        };
+
+        for (const [label, body] of Object.entries(large)) {
+            for (const contentLength of [true, false]) {
+                fake.respond("/api/chat", sizedBody(body, { status: 400, contentLength }));
+                assertPlain400(await failureOf(callChat()), `${label}, contentLength ${contentLength}`);
+            }
+        }
+    });
+
+    it("gives up on a body held open after about 1 s, long before the call's timeout, with the plain Error, and hangs up", { timeout: 10_000 }, async () => {
+        // the JSON so far is whole and matches: a body that never ends is still not read as one
+        const held = bodyThenSilence(JSON.stringify({ error: "context size" }), { status: 400 });
+        fake.respond("/api/chat", held.handler);
+        const startedAt = Date.now();
+
+        const error = await failureOf(callChat({ timeoutMs: 30_000 }));
+
+        assert.ok(Date.now() - startedAt < 3000, `it took ${Date.now() - startedAt} ms`);
+        assertPlain400(error, "a body held open");
+        await closedWithin(held, 2000);
+    });
+
+    it("keeps the plain Error when the connection is cut in the middle of the body of the 400", { timeout: 10_000 }, async () => {
+        fake.respond("/api/chat", (req, res) => {
+            res.on("error", () => {});
+            res.writeHead(400, { "Content-Type": "application/json" });
+            res.write("{\"error\":\"context size", () => req.socket.destroy());
+        });
+
+        assertPlain400(await failureOf(callChat()), "a cut body");
+    });
+
+    it("gives RequestCancelledError, not the 400, when the caller aborts while the body is being read", { timeout: 10_000 }, async () => {
+        const held = bodyThenSilence("{\"error\":\"", { status: 400 });
+        fake.respond("/api/chat", held.handler);
+        const controller = new AbortController();
+        const pending = failureOf(callChat({ timeoutMs: 30_000, signal: controller.signal }));
+
+        await held.arrived;
+        // long enough for the status to reach the caller, well under the 1 s given to the body
+        await sleep(200);
+        controller.abort();
+
+        const error = await pending;
+        assert.ok(error instanceof RequestCancelledError, describeError(error));
+        await closedWithin(held, 2000);
+    });
+
+    it("gives the 504, not the 400, when the call's timeout ends while the body is being read", { timeout: 10_000 }, async () => {
+        const held = bodyThenSilence("{\"error\":\"", { status: 400 });
+        fake.respond("/api/chat", held.handler);
+
+        const error = await failureOf(callChat({ timeoutMs: 300 }));
+
+        assert.ok(error instanceof AppError && error.status === 504, describeError(error));
+        await closedWithin(held, 2000);
+    });
+
+    it("reads the body of a chat only: an embed and the warm-up's load cancel the same 400 unread", { timeout: 10_000 }, async () => {
+        const calls: [string, string, () => Promise<unknown>][] = [
+            ["embed", "/api/embed", () => service.embedTextsService("qwen3-embedding:0.6b", ["a"], { timeoutMs: 30_000 })],
+            ["load", "/api/chat", () => callLoad({ timeoutMs: 30_000 })]
+        ];
+
+        for (const [label, path, call] of calls) {
+            const held = bodyThenSilence(JSON.stringify({ error: OVERFLOW_TEXT }), { status: 400 });
+            fake.respond(path, held.handler);
+            const startedAt = Date.now();
+
+            assertPlain400(await failureOf(call()), label);
+            assert.ok(Date.now() - startedAt < 800, `${label}: it took ${Date.now() - startedAt} ms, so the body was waited for`);
+            await closedWithin(held, 2000);
+
+            fake.respond(path, sizedBody(JSON.stringify({ error: OVERFLOW_TEXT }), { status: 400, contentLength: true }));
+            assertPlain400(await failureOf(call()), `${label}, the whole body`);
+        }
     });
 });
 

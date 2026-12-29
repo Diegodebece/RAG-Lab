@@ -76,3 +76,95 @@ describe("hasValidCitations", () => {
         assert.equal(hasValidCitations("Open the gear icon [F2], see also F9.", fragments), false);
     });
 });
+
+// A citation turned into a link (audit finding O1): a Markdown viewer would show "[F1]" as a link to an address the document or
+// the model chose, so the answer does not count as cited. This goes beyond RAG Web's rule; every case above still holds.
+describe("hasValidCitations: a citation turned into a link", () => {
+    // every one is asked about, and those the rule accepts are listed
+    const assertAll = (answers: string[], expected: boolean): void => {
+        assert.deepEqual(answers.filter((answer) => hasValidCitations(answer, fragments) !== expected), []);
+    };
+
+    it("rejects a known citation with '(' right after it, whatever follows, a list and an image included", () => {
+        assertAll([
+            "Open the gear icon [F2](https://bad.example/x).",
+            "Open the gear icon [F2](page.html).",
+            "Open the gear icon [F2](<https://bad.example>).",
+            "Open the gear icon [F2](page 3).",
+            "Open the gear icon [F2](",
+            "Both say so [F2, F3](//bad.example).",
+            "Look ![F2](https://bad.example/p.png)",
+            "Saved [F3], see [F1][F2](https://bad.example)."
+        ], false);
+    });
+
+    it("rejects a known citation followed by a label that is not a list of F-ids", () => {
+        assertAll([
+            "Open the gear icon [F2][1].",
+            "Open the gear icon [F2][here].",
+            "Open the gear icon [F2][F1 and more].",
+            "Both say so [F2, F3][ref]."
+        ], false);
+    });
+
+    it("rejects a reference definition for a citation: any case, up to 3 leading spaces, <...>, //host, a title, or the URL on the next line", () => {
+        assertAll([
+            "Open the gear icon [F2].\n\n[F2]: https://bad.example/x",
+            "Open the gear icon [F2].\n\n[f2]: https://bad.example/x",
+            "Open the gear icon [F2].\n\n [F2]: https://bad.example",
+            "Open the gear icon [F2].\n\n   [F2]: https://bad.example",
+            "Open the gear icon [F2].\n\n[F2]: <https://bad.example>",
+            "Open the gear icon [F2].\n\n[F2]: <page.html>",
+            "Open the gear icon [F2].\n\n[F2]: //bad.example/x",
+            "Open the gear icon [F2].\n\n[F2]:https://bad.example",
+            "Open the gear icon [F2].\n\n[F2]: https://bad.example \"a title\"",
+            "Open the gear icon [F2].\n\n[F2]:\nhttps://bad.example",
+            "Open the gear icon [F2].\n\n[F2]:\n   https://bad.example",
+            "Open the gear icon [F2].\n\n[F2]:\r\nhttps://bad.example",
+            "[F2]: https://bad.example"
+        ], false);
+    });
+
+    it("rejects an answer with one linked citation even when another citation is a plain one", () => {
+        assertAll([
+            "Saved automatically [F3]. Open the gear icon [F2](https://bad.example).",
+            "[F2](https://bad.example) Saved automatically [F3]."
+        ], false);
+    });
+
+    it("still accepts adjacent citations, a parenthesis after a space, a colon followed by a sentence, and links that are not made of a citation", () => {
+        assertAll([
+            "Open the gear icon [F2][F3].",
+            "Open the gear icon [F2][F1, F3].",
+            "Open the gear icon [F2] (page 3).",
+            "[F2]: The lantern is green",
+            "As the manual says [F2]: the lantern is green.",
+            "Open the gear icon [F2].\n\n[F3]: The lantern is green",
+            "Open the gear icon [F2] https://example.com",
+            "Read [the manual](https://example.com) and open the gear icon [F2].",
+            "Open the gear icon [F2].\n\n    [F2]: https://in-a-code-block.example"
+        ], true);
+    });
+
+    it("takes well under a second on each hostile text of near-links", () => {
+        const hostile = [
+            `[F1][${"[".repeat(200_000)}`,
+            "[F1][".repeat(50_000),
+            "[F1](".repeat(50_000),
+            `[F1]:${" ".repeat(200_000)}`,
+            `[F1]:${"\n".repeat(200_000)}`,
+            `[F1]: <${"a".repeat(200_000)}`,
+            "\n   [F1]: ".repeat(20_000),
+            `${"\n ".repeat(100_000)}[F1]`,
+            `[F1] ${"[".repeat(200_000)}`
+        ];
+
+        for (const [position, text] of hostile.entries()) {
+            const started = performance.now();
+
+            hasValidCitations(text, fragments);
+
+            assert.ok(performance.now() - started < 1000, `text ${position} took ${performance.now() - started} ms`);
+        }
+    });
+});

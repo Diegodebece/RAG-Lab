@@ -30,6 +30,23 @@ const assertRemoved = (ranges: Range[]): void => {
     assert.deepEqual(kept.slice(0, 10), [], `${kept.length} code point(s) were not removed`);
 };
 
+// Every code point of the ranges put between two letters becomes one space, and is counted once.
+const assertSpaced = (ranges: Range[]): void => {
+    const wrong: string[] = [];
+
+    for (const [first, last] of ranges) {
+        for (let codePoint = first; codePoint <= last; codePoint += 1) {
+            const result = filterPromptText(`a${char(codePoint)}b`);
+
+            if (result.text !== "a b" || result.removed !== 1) {
+                wrong.push(hex(codePoint));
+            }
+        }
+    }
+
+    assert.deepEqual(wrong.slice(0, 10), [], `${wrong.length} code point(s) did not become one space`);
+};
+
 // ASCII written in Unicode "tag" characters: invisible on screen, and read by some models as the letters themselves
 const asTags = (text: string): string => [...text].map((letter) => char(0xe0000 + (letter.codePointAt(0) ?? 0))).join("");
 
@@ -58,13 +75,56 @@ describe("filterPromptText: what it removes", () => {
         assertRemoved([[0xfff9, 0xfffb]]);
     });
 
-    it("removes C0 and C1 controls (DEL and carriage return included) except tab and line feed", () => {
-        assertRemoved([[0x0000, 0x0008], [0x000b, 0x001f], [0x007f, 0x009f]]);
-        assert.deepEqual(filterPromptText("one\ttwo\nthree\r\nfour"), { text: "one\ttwo\nthree\nfour", removed: 1 });
+    it("removes C0 and C1 controls (DEL included) except tab, line feed, and the ones that end a line", () => {
+        assertRemoved([[0x0000, 0x0008], [0x000e, 0x001f], [0x007f, 0x0084], [0x0086, 0x009f]]);
     });
 
     it("turns U+2028 and U+2029 into one space instead of deleting them, so words are not joined", () => {
         assert.deepEqual(filterPromptText(`one${char(0x2028)}two${char(0x2029)}three`), { text: "one two three", removed: 2 });
+    });
+
+    it("turns VT, FF, U+0085 and a CR with no line feed after it into one space each, so words are not joined", () => {
+        assertSpaced([[0x000b, 0x000d], [0x0085, 0x0085]]);
+        assert.deepEqual(filterPromptText("one\rtwo\r"), { text: "one two ", removed: 2 });
+    });
+
+    it("removes a CR before a line feed, and turns an earlier CR of a run into a space", () => {
+        assert.deepEqual(filterPromptText("one\ttwo\nthree\r\nfour"), { text: "one\ttwo\nthree\nfour", removed: 1 });
+        assert.deepEqual(filterPromptText("a\r\r\nb\r\n"), { text: "a \nb\n", removed: 3 });
+    });
+
+    // characters that show as a blank or as nothing a person can read, but stand between words (audit finding O2)
+    it("turns private-use characters, U+2800, U+FFFC, U+13441 and U+13442 into one space each, and counts them", () => {
+        assertSpaced([
+            [0xe000, 0xf8ff], [0xf0000, 0xf00ff], [0xfff00, 0xffffd], [0x100000, 0x1000ff], [0x10ff00, 0x10fffd],
+            [0x2800, 0x2800], [0xfffc, 0xfffc], [0x13441, 0x13442]
+        ]);
+        assert.deepEqual(filterPromptText(`a${char(0x2800)}${char(0x2800)}b`), { text: "a  b", removed: 2 });
+    });
+
+    it("deletes the noncharacters, U+1D159, U+16FE4 and U+13430-U+1343F, and counts them", () => {
+        const noncharacters: Range[] = [[0xfdd0, 0xfdef]];
+
+        for (let plane = 0; plane <= 16; plane += 1) {
+            noncharacters.push([plane * 0x10000 + 0xfffe, plane * 0x10000 + 0xffff]);
+        }
+
+        assertRemoved([...noncharacters, [0x1d159, 0x1d159], [0x16fe4, 0x16fe4], [0x13430, 0x1343f]]);
+    });
+
+    it("keeps the spaces, the Arabic number signs, and the visible characters next to the ones above", () => {
+        const spaces = [0x00a0, 0x1680, 0x2000, 0x2007, 0x200a, 0x202f, 0x205f, 0x3000];
+        const numberSigns = [0x0600, 0x0601, 0x0602, 0x0603, 0x0604, 0x0605, 0x06dd];
+        const neighbors = [0x27ff, 0x2801, 0x28ff, 0xfdcf, 0xfdf0, 0xfffd, 0x1342f, 0x13440, 0x16fe3, 0x1d158, 0x1d15a];
+        const text = `a${[...spaces, ...numberSigns, ...neighbors].map(char).join("b")}c`;
+
+        assert.deepEqual(filterPromptText(text), { text, removed: 0 });
+    });
+
+    it("changes nothing more on a second pass over what it made of those characters", () => {
+        const once = filterPromptText(`a\r\rb${char(0x000b)}c${char(0xe000)}d${char(0x13430)}e${char(0xfdd0)}f\r\n`).text;
+
+        assert.deepEqual(filterPromptText(once), { text: once, removed: 0 });
     });
 
     it("deletes Unicode tag characters and never translates them: a hidden instruction spelled in tags leaves neither the tags nor its ASCII words", () => {

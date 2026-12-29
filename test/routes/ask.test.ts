@@ -5,8 +5,9 @@ import assert from "node:assert/strict";
 import { createHmac, randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
+import { gzipSync } from "node:zlib";
 import request from "supertest";
-import { PAD_MARKER, chat, dropConnection, embeddingsFor, fakeTokenCount, httpError, startFakeOllama, waitForRequests } from "../doubles/fakeOllama.js";
+import { PAD_MARKER, chat, dropConnection, embeddingsFor, fakeTokenCount, httpError, sizedBody, startFakeOllama, waitForRequests } from "../doubles/fakeOllama.js";
 import type { ChatOptions } from "../doubles/fakeOllama.js";
 
 // POST /v1/documents/:id/ask (layer 6): a question about one of the caller's documents, answered by the small model. It reuses the
@@ -123,8 +124,9 @@ const answered = async (response: request.Response): Promise<void> => {
 };
 
 const DATA_KEYS = [
-    "answer", "answerHiddenCharacters", "citations", "citationsValid", "configuration", "configurationHash", "createdAt", "documentId",
-    "finishReason", "fragments", "id", "indexId", "kind", "profileId", "status", "structuredFailure", "timings", "tokens"
+    "answer", "answerHasLinks", "answerHiddenCharacters", "citations", "citationsValid", "configuration", "configurationHash", "createdAt",
+    "documentId", "filteredCharacters", "finishReason", "fragments", "id", "indexId", "kind", "profileId", "status", "structuredFailure",
+    "timings", "tokens"
 ];
 const FIXED = { numCtx: 8192, seed: 42, think: false, promptId: "answer-prompt-v1" };
 const NO_CHAT_COLUMNS = {
@@ -153,6 +155,8 @@ describe("POST /v1/documents/:id/ask: the response and the stored run", () => {
         assert.equal(data.status, "answered");
         assert.equal(data.answer, ANSWER);
         assert.equal(data.answerHiddenCharacters, 0);
+        assert.equal(data.answerHasLinks, false);
+        assert.equal(data.filteredCharacters, 0);
         assert.deepEqual(data.citations, ["F1"]);
         assert.equal(data.citationsValid, true);
         assert.equal(data.structuredFailure, null);
@@ -406,6 +410,8 @@ describe("POST /v1/documents/:id/ask: statuses and citations", () => {
         assert.equal(data.status, "no_match");
         assert.equal(data.answer, FALLBACK_EN);
         assert.equal(data.answerHiddenCharacters, 0);
+        assert.equal(data.answerHasLinks, false);
+        assert.equal(data.filteredCharacters, null);
         assert.deepEqual(data.citations, []);
         assert.equal(data.citationsValid, null);
         assert.equal(data.structuredFailure, null);
@@ -555,6 +561,14 @@ describe("POST /v1/documents/:id/ask: what is filtered and what is not", () => {
         assert.equal(payloadOf(body).fragments[0].source, "notes<1>.txt");
         // the three of the chunk and the one of the filename, which is filtered once
         assert.equal((await readRuns())[0].filteredCharacters, 4);
+        assert.equal(response.body.data.filteredCharacters, 4, "the response reports the total that is stored");
+    });
+
+    it("answers 400 to a question made only of characters that show as blank (U+2800, U+FFFC, private use): nothing sent, counted or stored", { timeout: 20_000 }, async () => {
+        const { user, document } = await seedAskable("ana@example.com");
+        const blank = [0x2800, 0xfffc, 0xe000].map((codePoint) => String.fromCodePoint(codePoint)).join("");
+
+        await assertRefused(await ask(user.auth, document.id, { question: blank }), 400, /./);
     });
 
     it("embeds the question as asked, filters it for the prompt, and hashes and counts the raw trimmed question", { timeout: 20_000 }, async () => {
@@ -663,6 +677,145 @@ describe("POST /v1/documents/:id/ask: what is filtered and what is not", () => {
     });
 });
 
+// Audit finding O1: the answer is never changed; the response says when it holds something a viewer would turn into a link or an
+// element, and a citation turned into a link does not count as a citation.
+describe("POST /v1/documents/:id/ask: links and markup in the answer", () => {
+    it("says answerHasLinks true and citationsValid false for a baseline answer whose citation is a link, and returns the text as written", { timeout: 20_000 }, async () => {
+        const { user, document } = await seedAskable("ana@example.com");
+        const content = "The lantern is green [F1](https://bad.example/collect).";
+        answering({ content });
+
+        const response = await ask(user.auth, document.id, { question: QUESTION });
+
+        await answered(response);
+        assert.equal(response.body.data.status, "answered");
+        assert.equal(response.body.data.answer, content);
+        assert.equal(response.body.data.answerHasLinks, true);
+        assert.equal(response.body.data.citationsValid, false);
+        assert.equal((await readRuns())[0].citationsValid, false);
+    });
+
+    it("says answerHasLinks true for a bare address or an HTML tag next to a plain citation, which stays valid", { timeout: 20_000 }, async () => {
+        const { user, document } = await seedAskable("ana@example.com");
+
+        for (const content of ["Green [F1], see https://example.com/lamp.", "Green <img src=x> [F1]."]) {
+            answering({ content });
+            const response = await ask(user.auth, document.id, { question: QUESTION });
+
+            await answered(response);
+            assert.deepEqual([response.body.data.answer, response.body.data.answerHasLinks, response.body.data.citationsValid], [content, true, true]);
+        }
+    });
+
+    it("looks for links in the text it returns, after the invisible characters are removed", { timeout: 20_000 }, async () => {
+        const { user, document } = await seedAskable("ana@example.com");
+        answering({ content: `Green [F1], see ht${ZERO_WIDTH_SPACE}tps:/${WORD_JOINER}/example.com.` });
+
+        const response = await ask(user.auth, document.id, { question: QUESTION });
+
+        await answered(response);
+        assert.equal(response.body.data.answer, "Green [F1], see https://example.com.");
+        assert.equal(response.body.data.answerHasLinks, true);
+    });
+
+    it("gives a structured answer whose citation is a link the fallback and invalid_citations, with answerHasLinks false for that fallback", { timeout: 20_000 }, async () => {
+        const { user, document } = await seedAskable("ana@example.com");
+        answering({ content: JSON.stringify({ answerable: true, answer: "Green [F1](https://bad.example)." }) });
+
+        const response = await ask(user.auth, document.id, { question: QUESTION, overrides: { answerMode: "structured" } });
+
+        await answered(response);
+        const data = response.body.data;
+        assert.deepEqual([data.status, data.answer, data.structuredFailure, data.answerHasLinks], ["insufficient_evidence", FALLBACK_EN, "invalid_citations", false]);
+    });
+});
+
+// Audit finding F1: the estimate can fall short for an index whose dense text is a small part of it, and Ollama then refuses the
+// prompt. The client is told what to lower, and nothing of Ollama's answer reaches it or the log.
+describe("POST /v1/documents/:id/ask: when the prompt does not fit after all", () => {
+    const PROSE = [0, 1, 2].map((position) => `page ${position}: the keeper wrote a long account of the harbor, the weather and the ships that passed. `.repeat(6));
+    const DIGITS = [3, 4, 5].map((position) => `${position}. ${"48151623420918274655 ".repeat(30)}`);
+    const BODY_MARKER = "OLLAMA-BODY-MARKER-9b2e";
+
+    it("answers 400 with the fixed message when Ollama refuses the prompt for the context size: the question counts, no run, nothing of the body", { timeout: 20_000 }, async (t) => {
+        const lines: string[] = [];
+
+        for (const method of ["log", "info", "warn", "error", "debug"] as const) {
+            t.mock.method(console, method, (...args: unknown[]) => {
+                lines.push(args.map(String).join(" "));
+            });
+        }
+
+        const { user, document } = await seedAskable("ana@example.com", { chunks: [...PROSE, ...DIGITS] });
+        fake.respond("/api/chat", sizedBody(JSON.stringify({
+            error: "request (13518 tokens) exceeds the available context size (8192 tokens), try increasing it",
+            trace: BODY_MARKER
+        }), { status: 400, contentLength: true }));
+
+        const response = await ask(user.auth, document.id, { question: QUESTION });
+
+        assert.equal(response.status, 400, JSON.stringify(response.body));
+        const { ModelContextOverflowError } = await import("../../src/v1/utils/modelContextOverflowError.util.js");
+        assert.deepEqual(response.body, { message: new ModelContextOverflowError().message });
+
+        for (const word of [/topK/, /neighborWindow/, /chunkSize/, /maxTokens/]) {
+            assert.match(response.body.message, word);
+        }
+
+        assert.equal(chatRequests().length, 1, "the chat was sent");
+        assert.equal(await usageOf(user.id), 1, "the embedding was done, so the question is counted");
+        assert.equal(await countRows("runs"), 0, "no run");
+
+        for (const fromBody of [BODY_MARKER, "13518", "try increasing"]) {
+            assert.ok(!JSON.stringify(response.body).includes(fromBody), `the response holds "${fromBody}"`);
+            assert.ok(!lines.some((line) => line.includes(fromBody)), `the log holds "${fromBody}": ${JSON.stringify(lines)}`);
+        }
+
+        answering();
+        await answered(await ask(user.auth, document.id, { question: QUESTION }));
+    });
+});
+
+// Audit finding F2: a compressed body is inflated through another stream, and the request stream is destroyed by the time the
+// controller runs, although the client is there. Only a real connection shows it, so these go over HTTP and not through supertest.
+describe("POST /v1/documents/:id/ask and /search: a gzip body over real HTTP", () => {
+    const post = async (path: string, auth: Auth, body: object, gzip: boolean): Promise<{ status: number; data?: { status: string } }> => {
+        const server = app.listen(0, "127.0.0.1");
+        await new Promise<void>((resolve) => server.once("listening", () => resolve()));
+        const { port } = server.address() as AddressInfo;
+        const text = Buffer.from(JSON.stringify(body), "utf8");
+
+        try {
+            const response = await fetch(`http://127.0.0.1:${port}${path}`, {
+                method: "POST",
+                headers: { [auth[0]]: auth[1], "Content-Type": "application/json", ...(gzip ? { "Content-Encoding": "gzip" } : {}) },
+                body: gzip ? gzipSync(text) : text,
+                signal: AbortSignal.timeout(10_000)
+            });
+            const answer = await response.json() as { data?: { status: string } };
+
+            return { status: response.status, data: answer.data };
+        } finally {
+            server.closeAllConnections();
+            await new Promise<void>((resolve) => server.close(() => resolve()));
+        }
+    };
+
+    for (const [route, status] of [["ask", "answered"], ["search", "matched"]] as const) {
+        it(`answers a gzip body on /${route} with 200, like a plain one, and stores its run`, { timeout: 30_000 }, async () => {
+            const { user, document } = await seedAskable("ana@example.com");
+            const path = `/v1/documents/${document.id}/${route}`;
+
+            const plain = await post(path, user.auth, { question: QUESTION }, false);
+            assert.deepEqual([plain.status, plain.data?.status], [200, status], "the plain body");
+
+            const compressed = await post(path, user.auth, { question: QUESTION }, true);
+            assert.deepEqual([compressed.status, compressed.data?.status], [200, status], "the gzip body");
+            assert.equal(await countRows("runs"), 2);
+        });
+    }
+});
+
 describe("POST /v1/documents/:id/ask: who may ask, and with what", () => {
     it("answers 401 without a token", { timeout: 10_000 }, async () => {
         const response = await request(app).post(`/v1/documents/${randomUUID()}/ask`).send({ question: QUESTION });
@@ -766,6 +919,8 @@ describe("POST /v1/documents/:id/ask: the budget of the context window", () => {
 
         await assertRefused(response, 400, /8,?192/);
         assert.match(response.body.message, /top ?k|chunk ?size|max ?tokens|neighbo/i);
+        // the filename is sent with every fragment, so a long one is a cause too (audit finding O7)
+        assert.match(response.body.message, /file ?name/i);
 
         await seedQuestionUsage(user.id, 30);
         const atTheLimit = await ask(user.auth, document.id, { question: QUESTION, overrides: WIDE });
@@ -834,6 +989,29 @@ describe("POST /v1/documents/:id/ask: when the model server fails", () => {
 
     it("answers 503 when the connection to the chat drops, and counts the question", { timeout: 20_000 }, async (t) => {
         await failsTheChat(t, () => fake.respond("/api/chat", dropConnection), 503, "The model server is not available");
+    });
+
+    it("answers 500 when the run cannot be stored after a good chat: the question is counted, and the user can ask again", { timeout: 30_000 }, async (t) => {
+        t.mock.method(console, "error", () => {});
+        const { user, document } = await seedAskable("ana@example.com");
+
+        // the insert fails in the database itself; the right comes back before the next question
+        await ownerPool.query("REVOKE INSERT ON runs FROM rag_lab_api");
+
+        try {
+            const failed = await ask(user.auth, document.id, { question: QUESTION });
+
+            assert.equal(failed.status, 500, JSON.stringify(failed.body));
+            assert.deepEqual(failed.body, { message: "Internal server error" });
+            assert.equal(chatRequests().length, 1, "the chat was sent and answered");
+            assert.equal(await usageOf(user.id), 1);
+            assert.equal(await countRows("runs"), 0);
+        } finally {
+            await ownerPool.query("GRANT INSERT ON runs TO rag_lab_api");
+        }
+
+        await answered(await ask(user.auth, document.id, { question: QUESTION }));
+        assert.equal(await countRows("runs"), 1);
     });
 
     it("sends no chat and counts nothing when the embedding fails", { timeout: 20_000 }, async () => {

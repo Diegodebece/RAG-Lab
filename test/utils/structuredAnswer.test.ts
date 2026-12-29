@@ -132,4 +132,11 @@ describe("interpretStructuredAnswer: each break of the contract has its reason c
         assertFailure(answerable("Baker Street [F1, F3]."), "invalid_citations");
         assertFailure(answerable("Baker Street [F1], see F9."), "invalid_citations");
     });
+
+    it("invalid_citations when a citation is turned into a link, also next to a plain one", () => {
+        assertFailure(answerable("Baker Street [F1](https://bad.example)."), "invalid_citations");
+        assertFailure(answerable("Baker Street [F1][here]."), "invalid_citations");
+        assertFailure(answerable("Baker Street [F1].\n\n[F1]: https://bad.example"), "invalid_citations");
+        assertFailure(answerable("Watson too [F2]. Baker Street [F1](https://bad.example)."), "invalid_citations");
+    });
 });

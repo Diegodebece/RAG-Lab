@@ -83,10 +83,13 @@ const CHUNK_COLUMNS = ["chunk_index", "embedding", "index_id", "text"];
 const USAGE_COLUMNS = ["accepted_at", "id", "user_id"];
 // The count of the day's questions (layer 5, round 2): written once for every embedding done for a question, and only ever counted.
 const QUESTION_USAGE_COLUMNS = ["id", "used_at", "user_id"];
-// The table of layer 5: a run is written once, by the search, and never changed or given back. The columns, in alphabetical order.
+// The table of layer 5, widened by layer 6: a run is written once, by the search or the answer, and never changed or given back.
+// The columns, in alphabetical order.
 const RUN_COLUMNS = [
-    "configuration", "configuration_hash", "created_at", "document_id", "embedding_ms", "embedding_tokens", "fragments", "id", "index_id", "kind",
-    "profile_id", "question_characters", "question_hash", "retrieval_ms", "status", "total_ms", "user_id", "wait_ms"
+    "answer_characters", "chat_eval_ms", "chat_eval_tokens", "chat_finish", "chat_load_ms", "chat_ms", "chat_prompt_estimate", "chat_prompt_ms",
+    "chat_prompt_tokens", "citations", "citations_valid", "configuration", "configuration_hash", "created_at", "document_id", "embedding_ms",
+    "embedding_tokens", "filtered_characters", "fragments", "id", "index_id", "kind", "profile_id", "question_characters", "question_hash",
+    "retrieval_ms", "status", "structured_failure", "total_ms", "user_id", "wait_ms"
 ];
 
 // the columns of a table the API role may update, in alphabetical order, and the columns the table has
@@ -659,7 +662,7 @@ describe("the API role", () => {
 
         assert.deepEqual(rows.map((row) => row.version), [
             "001_init.sql", "002_api_role.sql", "003_users.sql", "004_default_profile.sql", "005_profiles.sql",
-            "006_documents.sql", "007_document_indexes.sql", "008_index_build_usage.sql", "009_runs.sql"
+            "006_documents.sql", "007_document_indexes.sql", "008_index_build_usage.sql", "009_runs.sql", "010_answer_runs.sql"
         ]);
     });
 

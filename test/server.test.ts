@@ -394,9 +394,10 @@ const assertOnlySent = (fake: Awaited<ReturnType<typeof startFakeOllama>>, expec
     assert.ok(inputs.filter((text) => !chunks.includes(text)).length <= 1, `beyond the chunks only the warm-up's one text: ${JSON.stringify(inputs)}`);
 };
 
-// The warm-up (layer 6, decision D8): after the startup checks the server loads the answer model with an empty chat and the
-// embedding model with a tiny embed, in the background and through the model's turn, so the first question does not wait for a load.
-// It never keeps the API from serving, a failure of it is logged by name and code only, and a shutdown stops it.
+// The warm-up (layer 6, decision D8): after the startup checks the server loads the embedding model with a tiny embed and then the
+// answer model with an empty chat, in the background, so the first question does not wait for a load. Each load takes a turn of the
+// model server of its own. It never keeps the API from serving, a failure of it is logged by name and code only, and a shutdown
+// stops it.
 describe("server startup: the warm-up of the models", () => {
     const fakes: Awaited<ReturnType<typeof startFakeOllama>>[] = [];
 
@@ -453,7 +454,7 @@ describe("server startup: the warm-up of the models", () => {
     const sentTheNote = (fake: Awaited<ReturnType<typeof startFakeOllama>>): boolean =>
         fake.requests.some((request) => request.path === "/api/embed" && (request.body as { input: string[] }).input.some((text) => text.includes("lighthouse")));
 
-    it("sends an empty /api/chat with the answer model and the fixed values of an answer, and a tiny embed", { timeout: 40_000 }, async () => {
+    it("sends a tiny embed and then an empty /api/chat with the answer model and the fixed values of an answer", { timeout: 40_000 }, async () => {
         await freshDatabase();
         const fake = await startModelServer();
         const server = await startServer({ OLLAMA_BASE_URL: fake.url });
@@ -469,6 +470,7 @@ describe("server startup: the warm-up of the models", () => {
         assert.equal(embed.model, "qwen3-embedding:0.6b");
         assert.equal(embed.input.length, 1);
         assert.ok(embed.input[0].length <= 100, "a tiny text");
+        assert.deepEqual(fake.requests.map((request) => request.path).filter((path) => path !== "/api/tags"), ["/api/embed", "/api/chat"]);
     });
 
     it("sends nothing to the model server when the startup checks refuse to start", { timeout: 40_000 }, async () => {
@@ -501,7 +503,53 @@ describe("server startup: the warm-up of the models", () => {
         assert.equal(health.body.data.database, "up");
     });
 
-    it("takes the model's turn: a build queued while the load is in flight is sent only after the load ends", { timeout: 60_000 }, async () => {
+    it("runs a build queued during the embedding model's load before the answer model's load", { timeout: 60_000 }, async () => {
+        await freshDatabase();
+        const fake = await startModelServer();
+        let release: () => void = () => {};
+        const gate = new Promise<void>((resolve) => {
+            release = resolve;
+        });
+        let arrived: () => void = () => {};
+        const loading = new Promise<void>((resolve) => {
+            arrived = resolve;
+        });
+        // only the warm-up's embed is held: the build's batch, which holds the note, is answered at once
+        fake.respond("/api/embed", embeddings({
+            beforeAnswer: async (input) => {
+                if (!input.some((text) => text.includes("lighthouse"))) {
+                    arrived();
+                    await gate;
+                }
+            }
+        }));
+        const server = await startServer({ OLLAMA_BASE_URL: fake.url });
+
+        try {
+            await within(15_000, "the embedding model's load reaching the model server", loading);
+            await waitForOutput(server, "Server running");
+            await uploadDocument(server);
+            await sleep(1500);
+            assert.equal(sentTheNote(fake), false, "the batch waits for the turn the load holds");
+
+            release();
+            await waitForRequests(fake, "/api/chat", 1, 15_000);
+            await waitFor("the batch to be sent", async () => (sentTheNote(fake) ? true : undefined), 15_000);
+
+            const order = fake.requests.filter((request) => request.path !== "/api/tags").map((request) => {
+                if (request.path === "/api/chat") {
+                    return "answer model's load";
+                }
+
+                return (request.body as { input: string[] }).input.some((text) => text.includes("lighthouse")) ? "batch" : "embedding model's load";
+            });
+            assert.deepEqual(order, ["embedding model's load", "batch", "answer model's load"]);
+        } finally {
+            release();
+        }
+    });
+
+    it("takes the model's turn: a build queued while the answer model's load is in flight is sent only after that load ends", { timeout: 60_000 }, async () => {
         await freshDatabase();
         const fake = await startModelServer();
         let release: () => void = () => {};
