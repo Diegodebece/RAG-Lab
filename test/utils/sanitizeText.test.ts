@@ -14,6 +14,15 @@ const SEPARATED_WORDS: [name: string, input: string][] = [
     ["a byte order mark before U+000C", `one${BYTE_ORDER_MARK}\u000Ctwo`],
     ["a byte order mark after U+000C", `one\u000C${BYTE_ORDER_MARK}two`],
     ["U+000C between null bytes", "one\u0000\u000C\u0000two"],
+    ["U+000C, a null byte, U+000C", "one\u000C\u0000\u000Ctwo"],
+];
+
+// characters that are simply deleted count as absent: the rule looks at what remains without them
+const DELETED_NEXT_TO_WHITESPACE: [name: string, input: string, cleaned: string][] = [
+    ["line feed, null byte, U+000C", "one\n\u0000\u000Ctwo", "one\ntwo"],
+    ["space, null byte, U+000C", "one \u0000\u000Ctwo", "one two"],
+    ["U+000C, null byte, line feed", "one\u000C\u0000\ntwo", "one\ntwo"],
+    ["line feed, byte order mark, U+000C", `one\n${BYTE_ORDER_MARK}\u000Ctwo`, "one\ntwo"],
 ];
 
 const NEXT_TO_WHITESPACE: [name: string, input: string, cleaned: string][] = [
@@ -69,11 +78,18 @@ describe("sanitizeText", () => {
         }
     });
 
+    it("ignores a deleted character between U+000C and the whitespace next to it", () => {
+        for (const [name, input, cleaned] of DELETED_NEXT_TO_WHITESPACE) {
+            assert.equal(sanitizeText(input), cleaned, name);
+        }
+    });
+
     it("changes nothing when it cleans its own output again", () => {
         const inputs: [name: string, input: string][] = [
             ...SEPARATED_WORDS,
             ...NEXT_TO_WHITESPACE.map(([name, input]): [string, string] => [name, input]),
             ...RUNS_NEXT_TO_WHITESPACE,
+            ...DELETED_NEXT_TO_WHITESPACE.map(([name, input]): [string, string] => [name, input]),
             // U+000C keeps e and the combining acute accent apart while the text is normalized
             ["U+000C between e and U+0301", "e\u000C\u0301"],
         ];
