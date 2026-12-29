@@ -29,6 +29,70 @@ const textsOf = (label: string, count: number): string[] => Array.from({ length:
 const summary = (fragments: { chunkIndex: number; retrieval: string; score?: number }[]) =>
     fragments.map((fragment) => [fragment.chunkIndex, fragment.retrieval, fragment.score]);
 
+// getIndexTextStatsService (layer 6, for the prompt budget): every chunk of one index of the user's, measured as the model reads
+// it (hidden characters filtered out), with the count and the total characters. It is read from the module object, so that the
+// tests of findFragmentsService run while it does not exist.
+const retrievalService = await import("../../src/v1/services/retrieval.service.js");
+
+interface Measure {
+    characters: number;
+    bytes: number;
+    escapedExtra: number;
+}
+
+const statsOf = async (userId: string, indexId: string): Promise<{ totalCharacters: number; chunkCount: number; chunks: Measure[] }> => {
+    const stats = (retrievalService as Record<string, unknown>).getIndexTextStatsService;
+
+    assert.equal(typeof stats, "function", "getIndexTextStatsService is not exported by retrieval.service.ts yet");
+
+    return (stats as (userId: string, indexId: string) => Promise<{ totalCharacters: number; chunkCount: number; chunks: Measure[] }>)(userId, indexId);
+};
+
+// by characters, so that the order the service returns the chunks in does not matter
+const sorted = (measures: Measure[]): Measure[] => [...measures].sort((a, b) => a.characters - b.characters);
+
+describe("getIndexTextStatsService", () => {
+    it("measures every chunk of the index after filtering its hidden characters, and returns their count and their total characters", { timeout: 15_000 }, async () => {
+        const userId = await seedUser("ana@example.com");
+        const document = await seedDocument(userId);
+        const hidden = `ab${String.fromCodePoint(0x200b)}${String.fromCodePoint(0xe0041)}c`;
+        const index = await seedIndex(document.id, { status: "ready", chunks: ["plain text", "a <b>", "caf\u00e9", hidden] });
+
+        const stats = await statsOf(userId, index.id);
+
+        assert.equal(stats.chunkCount, 4);
+        assert.equal(stats.totalCharacters, 22);
+        assert.deepEqual(sorted(stats.chunks), [
+            { characters: 3, bytes: 3, escapedExtra: 0 },
+            { characters: 4, bytes: 5, escapedExtra: 0 },
+            { characters: 5, bytes: 5, escapedExtra: 5 },
+            { characters: 10, bytes: 10, escapedExtra: 0 }
+        ]);
+    });
+
+    it("reads only the index it is given", { timeout: 15_000 }, async () => {
+        const userId = await seedUser("ana@example.com");
+        const document = await seedDocument(userId);
+        const index = await seedIndex(document.id, { status: "ready", chunkSize: 1000, chunks: ["one", "two"] });
+        await seedIndex(document.id, { status: "ready", chunkSize: 500, chunks: ["three", "four", "five"] });
+
+        const stats = await statsOf(userId, index.id);
+
+        assert.equal(stats.chunkCount, 2);
+        assert.equal(stats.totalCharacters, 6);
+    });
+
+    it("gives nothing of another user's index", { timeout: 15_000 }, async () => {
+        const ana = await seedUser("ana@example.com");
+        const bob = await seedUser("bob@example.com");
+        const document = await seedDocument(ana);
+        const index = await seedIndex(document.id, { status: "ready", chunks: ["ana's private text"] });
+
+        assert.deepEqual(await statsOf(bob, index.id), { totalCharacters: 0, chunkCount: 0, chunks: [] });
+        assert.deepEqual(await statsOf(ana, randomUUID()), { totalCharacters: 0, chunkCount: 0, chunks: [] });
+    });
+});
+
 describe("findFragmentsService: the ranking", () => {
     it("ranks the chunks by cosine similarity, highest first, with the exact scores, and breaks a tie by the position in the document", { timeout: 15_000 }, async () => {
         const userId = await seedUser("ana@example.com");

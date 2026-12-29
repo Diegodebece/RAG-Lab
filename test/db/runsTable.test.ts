@@ -5,9 +5,10 @@ import type { Pool } from "pg";
 import { closeTestPools, ownerPool, resetTestDatabase } from "./testDatabase.js";
 import { sha256Of } from "../documentsFixtures.js";
 
-// The runs table (layer 5, migration 009): one row per question that was answered, the record of what ran and the count the
-// daily limit of questions reads. Layer 5 stores only retrieval runs. Everything is done as the owner, except what the API role may
-// and may not do with it, which is done through the app's own pool on purpose.
+// The runs table (layer 5, migration 009; widened by layer 6, migration 010): one row per question that was answered, the record of
+// what ran and the count the daily limit of questions reads. Layer 5 stores retrieval runs, layer 6 adds answer runs with the chat's
+// tokens, times and checks, and never any text. Everything is done as the owner, except what the API role may and may not do with
+// it, which is done through the app's own pool on purpose.
 const { pool } = await import("../../src/v1/config/db.config.js");
 
 before(resetTestDatabase);
@@ -64,7 +65,7 @@ const validRow = (userId: string): Record<string, unknown> => ({
 const insertRun = async (row: Record<string, unknown>, queryable: Pool = ownerPool): Promise<string> => {
     const names = Object.keys(row);
     const { rows } = await queryable.query<{ id: string }>(
-        `INSERT INTO runs (${names.join(", ")}) VALUES (${names.map((name, index) => (["configuration", "fragments"].includes(name) ? `$${index + 1}::jsonb` : `$${index + 1}`)).join(", ")}) RETURNING id`,
+        `INSERT INTO runs (${names.join(", ")}) VALUES (${names.map((name, index) => (["configuration", "fragments", "citations"].includes(name) ? `$${index + 1}::jsonb` : `$${index + 1}`)).join(", ")}) RETURNING id`,
         names.map((name) => row[name])
     );
     return rows[0].id;
@@ -89,18 +90,30 @@ const indexColumnsOf = async (table: string): Promise<string[][]> => {
 };
 
 describe("the runs table: its shape", () => {
-    it("has the planned columns, with these types, and only profile_id, document_id and index_id optional", async () => {
+    it("has the planned columns, with these types, and only profile_id, document_id, index_id and the thirteen answer columns optional", async () => {
         const { rows } = await ownerPool.query(
-            "SELECT column_name, data_type, is_nullable FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'runs' ORDER BY column_name"
+            "SELECT column_name, data_type, is_nullable FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'runs' ORDER BY column_name COLLATE \"C\""
         );
 
         assert.deepEqual(rows, [
+            { column_name: "answer_characters", data_type: "integer", is_nullable: "YES" },
+            { column_name: "chat_eval_ms", data_type: "double precision", is_nullable: "YES" },
+            { column_name: "chat_eval_tokens", data_type: "integer", is_nullable: "YES" },
+            { column_name: "chat_finish", data_type: "text", is_nullable: "YES" },
+            { column_name: "chat_load_ms", data_type: "double precision", is_nullable: "YES" },
+            { column_name: "chat_ms", data_type: "double precision", is_nullable: "YES" },
+            { column_name: "chat_prompt_estimate", data_type: "integer", is_nullable: "YES" },
+            { column_name: "chat_prompt_ms", data_type: "double precision", is_nullable: "YES" },
+            { column_name: "chat_prompt_tokens", data_type: "integer", is_nullable: "YES" },
+            { column_name: "citations", data_type: "jsonb", is_nullable: "YES" },
+            { column_name: "citations_valid", data_type: "boolean", is_nullable: "YES" },
             { column_name: "configuration", data_type: "jsonb", is_nullable: "NO" },
             { column_name: "configuration_hash", data_type: "text", is_nullable: "NO" },
             { column_name: "created_at", data_type: "timestamp with time zone", is_nullable: "NO" },
             { column_name: "document_id", data_type: "uuid", is_nullable: "YES" },
             { column_name: "embedding_ms", data_type: "double precision", is_nullable: "NO" },
             { column_name: "embedding_tokens", data_type: "integer", is_nullable: "NO" },
+            { column_name: "filtered_characters", data_type: "integer", is_nullable: "YES" },
             { column_name: "fragments", data_type: "jsonb", is_nullable: "NO" },
             { column_name: "id", data_type: "uuid", is_nullable: "NO" },
             { column_name: "index_id", data_type: "uuid", is_nullable: "YES" },
@@ -110,6 +123,7 @@ describe("the runs table: its shape", () => {
             { column_name: "question_hash", data_type: "text", is_nullable: "NO" },
             { column_name: "retrieval_ms", data_type: "double precision", is_nullable: "NO" },
             { column_name: "status", data_type: "text", is_nullable: "NO" },
+            { column_name: "structured_failure", data_type: "text", is_nullable: "YES" },
             { column_name: "total_ms", data_type: "double precision", is_nullable: "NO" },
             { column_name: "user_id", data_type: "uuid", is_nullable: "NO" },
             { column_name: "wait_ms", data_type: "double precision", is_nullable: "NO" }
@@ -158,10 +172,10 @@ describe("the runs table: its shape", () => {
 });
 
 describe("the runs table: what its CHECKs refuse", () => {
-    it("refuses a kind that is not retrieval, and a status that is not matched or no_match (23514), and accepts both statuses", async () => {
+    it("refuses a kind that is not retrieval or answer, and on a retrieval run a status that is not matched or no_match (23514), and accepts both statuses", async () => {
         const userId = await seedUser("ana@example.com");
 
-        for (const kind of ["answer", "Retrieval", "", "retrieval "]) {
+        for (const kind of ["summary", "Retrieval", "", "retrieval "]) {
             assert.equal(await refusalOf({ ...validRow(userId), kind, configuration: CONFIGURATION.replace("\"retrieval\"", JSON.stringify(kind)) }), "23514", `kind ${JSON.stringify(kind)}`);
         }
 
@@ -260,6 +274,321 @@ describe("the runs table: what its CHECKs refuse", () => {
 
         assert.equal(await refusalOf({ ...validRow(userId), embedding_tokens: -1 }), "23514");
         assert.equal(await refusalOf({ ...validRow(userId), embedding_tokens: 0 }), undefined);
+    });
+});
+
+// ---- Answer runs (layer 6, migration 010) ----
+
+const ANSWER_SETTINGS = {
+    chunkSize: 1000, embeddingModel: "qwen3-embedding:0.6b", retrievalMode: "vector", topK: 3, minScore: 0.3, neighborWindow: 1,
+    smallModel: "qwen3.5:4b", temperature: 0, maxTokens: 1024, answerLanguage: "en", answerMode: "baseline"
+};
+const FIXED = { numCtx: 8192, seed: 42, think: false, promptId: "answer-prompt-v1" };
+
+const answerConfiguration = (answerMode = "baseline"): string =>
+    JSON.stringify({ kind: "answer", version: 1, settings: { ...ANSWER_SETTINGS, answerMode }, fixed: FIXED });
+
+// what a run that asked the chat holds, whether it was answered or not: none of these may be NULL on it
+const CHAT_VALUES: Record<string, unknown> = {
+    chat_prompt_estimate: 900,
+    chat_prompt_tokens: 812,
+    chat_eval_tokens: 25,
+    chat_ms: 1250.5,
+    chat_load_ms: 5,
+    chat_prompt_ms: 200.25,
+    chat_eval_ms: 900,
+    chat_finish: "stop",
+    answer_characters: 48,
+    filtered_characters: 0
+};
+const CHAT_COLUMNS = Object.keys(CHAT_VALUES);
+
+// a value each of the thirteen new columns accepts on some row
+const ANSWER_VALUES: Record<string, unknown> = { ...CHAT_VALUES, citations: "[\"F1\"]", citations_valid: true, structured_failure: "invalid_json" };
+const ANSWER_COLUMNS = Object.keys(ANSWER_VALUES);
+
+type AnswerStatusName = "answered" | "insufficient_evidence" | "no_match";
+
+// a complete, valid answer row of the status
+const answerRow = (userId: string, status: AnswerStatusName, answerMode = "baseline"): Record<string, unknown> => ({
+    ...validRow(userId),
+    kind: "answer",
+    status,
+    configuration: answerConfiguration(answerMode),
+    ...(status === "no_match"
+        ? { citations: "[]" }
+        : { ...CHAT_VALUES, citations: status === "answered" ? "[\"F1\",\"F2\"]" : "[]", citations_valid: status === "answered" ? true : null })
+});
+
+const constraintOf = async (row: Record<string, unknown>): Promise<string | undefined> => {
+    try {
+        await insertRun(row);
+        return undefined;
+    } catch (error) {
+        const details = error as { code?: string; constraint?: string; message?: string };
+        return details.code === "23514" ? details.constraint : `${details.code}: ${details.message}`;
+    }
+};
+
+describe("the runs table: the answer runs it accepts", () => {
+    it("accepts an answered run and an insufficient_evidence run with every chat column, and gives the values back", async () => {
+        const userId = await seedUser("ana@example.com");
+
+        const answered = await insertRun(answerRow(userId, "answered"));
+        await insertRun(answerRow(userId, "insufficient_evidence"));
+
+        const { rows } = await ownerPool.query(`SELECT ${ANSWER_COLUMNS.join(", ")} FROM runs WHERE id = $1`, [answered]);
+        assert.deepEqual(rows[0], { ...CHAT_VALUES, citations: ["F1", "F2"], citations_valid: true, structured_failure: null });
+        assert.equal(await count(), 2);
+    });
+
+    it("accepts an answered run whose citations are not valid and whose chat stopped at the token limit", async () => {
+        const userId = await seedUser("ana@example.com");
+
+        assert.equal(await refusalOf({ ...answerRow(userId, "answered"), citations: "[]", citations_valid: false, chat_finish: "length" }), undefined);
+    });
+
+    it("accepts an answer no_match run with the chat columns NULL and citations []", async () => {
+        const userId = await seedUser("ana@example.com");
+
+        for (const answerMode of ["baseline", "structured"]) {
+            const id = await insertRun(answerRow(userId, "no_match", answerMode));
+            const { rows } = await ownerPool.query<Record<string, unknown>>(`SELECT ${ANSWER_COLUMNS.join(", ")} FROM runs WHERE id = $1`, [id]);
+
+            assert.deepEqual(rows[0], { ...Object.fromEntries(ANSWER_COLUMNS.map((column) => [column, null])), citations: [] });
+        }
+    });
+
+    it("accepts each of the four reasons of a structured failure on an insufficient_evidence run of a structured configuration, and none at all", async () => {
+        const userId = await seedUser("ana@example.com");
+
+        for (const reason of ["invalid_json", "invalid_shape", "empty_answer", "invalid_citations", null]) {
+            assert.equal(await refusalOf({ ...answerRow(userId, "insufficient_evidence", "structured"), structured_failure: reason }), undefined, String(reason));
+        }
+    });
+
+    it("lets the API role insert and read an answer run, the way the answer route does", async () => {
+        const userId = await seedUser("ana@example.com");
+
+        const id = await insertRun(answerRow(userId, "answered"), pool);
+        const { rows } = await pool.query<{ kind: string; status: string; chat_finish: string }>("SELECT kind, status, chat_finish FROM runs WHERE id = $1", [id]);
+
+        assert.deepEqual(rows, [{ kind: "answer", status: "answered", chat_finish: "stop" }]);
+    });
+});
+
+describe("the runs table: what it refuses of an answer run", () => {
+    it("refuses an answer run with none of the answer columns, by runs_answer_columns_check: kind answer and its status are allowed", async () => {
+        const userId = await seedUser("ana@example.com");
+        const bare = { ...validRow(userId), kind: "answer", status: "no_match", configuration: answerConfiguration() };
+
+        assert.equal(await constraintOf(bare), "runs_answer_columns_check");
+    });
+
+    it("refuses kind answer with status matched, and kind retrieval with status answered or insufficient_evidence (23514)", async () => {
+        const userId = await seedUser("ana@example.com");
+
+        for (const status of ["answered", "insufficient_evidence", "no_match"] as const) {
+            assert.equal(await refusalOf(answerRow(userId, status)), undefined, `answer ${status} is stored`);
+        }
+
+        assert.equal(await refusalOf({ ...answerRow(userId, "answered"), status: "matched" }), "23514", "answer matched");
+        assert.equal(await refusalOf({ ...answerRow(userId, "no_match"), status: "matched" }), "23514", "answer matched, with no chat");
+        assert.equal(await refusalOf({ ...validRow(userId), status: "answered" }), "23514", "retrieval answered");
+        assert.equal(await refusalOf({ ...validRow(userId), status: "insufficient_evidence" }), "23514", "retrieval insufficient_evidence");
+        assert.equal(await count(), 3);
+    });
+
+    // a row that is wrong in its status only: the other checks take it, so the status check is what refuses it
+    it("refuses an answer run with status matched by runs_status_check, on a row every other check accepts", async () => {
+        const userId = await seedUser("ana@example.com");
+
+        assert.equal(await constraintOf({ ...answerRow(userId, "insufficient_evidence"), status: "matched" }), "runs_status_check");
+        assert.equal(await count(), 0);
+    });
+
+    // no row can break runs_kind_check alone (status and columns are checked by kind), so its definition is read
+    it("defines runs_kind_check as the kinds retrieval and answer and no other", async () => {
+        const { rows } = await ownerPool.query<{ definition: string }>(
+            "SELECT pg_get_constraintdef(oid) AS definition FROM pg_constraint WHERE conrelid = 'public.runs'::regclass AND conname = 'runs_kind_check'"
+        );
+
+        assert.equal(rows.length, 1);
+        assert.match(rows[0].definition, /^CHECK \(\(kind = ANY \(ARRAY\[/);
+        assert.deepEqual([...rows[0].definition.matchAll(/'([^']*)'/g)].map((match) => match[1]), ["retrieval", "answer"]);
+    });
+
+    for (const status of ["answered", "insufficient_evidence"] as const) {
+        for (const column of [...CHAT_COLUMNS, "citations"]) {
+            it(`refuses an ${status} run whose ${column} is NULL (23514)`, async () => {
+                const userId = await seedUser("ana@example.com");
+
+                assert.equal(await refusalOf(answerRow(userId, status)), undefined, "the complete row is stored");
+                assert.equal(await refusalOf({ ...answerRow(userId, status), [column]: null }), "23514");
+                assert.equal(await count(), 1);
+            });
+        }
+    }
+
+    for (const column of [...CHAT_COLUMNS, "citations_valid", "structured_failure"]) {
+        it(`refuses an answer no_match run with ${column} set (23514)`, async () => {
+            const userId = await seedUser("ana@example.com");
+
+            assert.equal(await refusalOf(answerRow(userId, "no_match", "structured")), undefined, "the empty row is stored");
+            assert.equal(await refusalOf({ ...answerRow(userId, "no_match", "structured"), [column]: ANSWER_VALUES[column] }), "23514");
+            assert.equal(await count(), 1);
+        });
+    }
+
+    it("refuses an answer no_match run with citations in the list, or with no list at all (23514)", async () => {
+        const userId = await seedUser("ana@example.com");
+
+        assert.equal(await refusalOf(answerRow(userId, "no_match")), undefined);
+        assert.equal(await refusalOf({ ...answerRow(userId, "no_match"), citations: "[\"F1\"]" }), "23514", "a citation");
+        assert.equal(await refusalOf({ ...answerRow(userId, "no_match"), citations: null }), "23514", "NULL");
+        assert.equal(await count(), 1);
+    });
+
+    for (const column of ANSWER_COLUMNS) {
+        it(`refuses a retrieval run with ${column} set (23514)`, async () => {
+            const userId = await seedUser("ana@example.com");
+
+            assert.equal(await refusalOf({ ...validRow(userId), [column]: null }), undefined, "with the column NULL it is stored");
+
+            for (const status of ["matched", "no_match"]) {
+                assert.equal(await refusalOf({ ...validRow(userId), status, [column]: ANSWER_VALUES[column] }), "23514", status);
+            }
+
+            assert.equal(await count(), 1);
+        });
+    }
+
+    it("refuses an answer run whose configuration has no fixed, and a retrieval run whose configuration has one (23514)", async () => {
+        const userId = await seedUser("ana@example.com");
+        const withoutFixed = JSON.stringify({ kind: "answer", version: 1, settings: ANSWER_SETTINGS });
+        const retrievalWithFixed = JSON.stringify({ ...(JSON.parse(CONFIGURATION) as object), fixed: FIXED });
+
+        for (const status of ["answered", "insufficient_evidence", "no_match"] as const) {
+            assert.equal(await refusalOf({ ...answerRow(userId, status), configuration: withoutFixed }), "23514", `answer ${status} without fixed`);
+        }
+
+        assert.equal(await refusalOf({ ...validRow(userId), configuration: retrievalWithFixed }), "23514", "retrieval with fixed");
+        assert.equal(await refusalOf(answerRow(userId, "answered")), undefined);
+        assert.equal(await refusalOf(validRow(userId)), undefined);
+        assert.equal(await count(), 2);
+    });
+
+    it("refuses citations_valid NULL on an answered run, and set on an insufficient_evidence or no_match run (23514)", async () => {
+        const userId = await seedUser("ana@example.com");
+
+        assert.equal(await refusalOf(answerRow(userId, "answered")), undefined);
+        assert.equal(await refusalOf({ ...answerRow(userId, "answered"), citations_valid: null }), "23514", "answered, NULL");
+
+        for (const value of [true, false]) {
+            assert.equal(await refusalOf({ ...answerRow(userId, "insufficient_evidence"), citations_valid: value }), "23514", `insufficient_evidence, ${value}`);
+            assert.equal(await refusalOf({ ...answerRow(userId, "no_match"), citations_valid: value }), "23514", `no_match, ${value}`);
+        }
+
+        assert.equal(await count(), 1);
+    });
+
+    it("refuses structured_failure on a baseline run and on an answered run of a structured configuration (23514)", async () => {
+        const userId = await seedUser("ana@example.com");
+
+        assert.equal(await refusalOf(answerRow(userId, "insufficient_evidence", "structured")), undefined);
+
+        for (const reason of ["invalid_json", "invalid_shape", "empty_answer", "invalid_citations"]) {
+            assert.equal(await refusalOf({ ...answerRow(userId, "insufficient_evidence", "baseline"), structured_failure: reason }), "23514", `baseline, ${reason}`);
+            assert.equal(await refusalOf({ ...answerRow(userId, "answered", "structured"), structured_failure: reason }), "23514", `answered, ${reason}`);
+        }
+
+        assert.equal(await count(), 1);
+    });
+
+    // the CHECK's NULL trap: configuration -> 'settings' ->> 'answerMode' is NULL when the key is missing, a comparison with NULL is
+    // NULL, and a CHECK lets NULL through
+    it("refuses structured_failure on a configuration with no answerMode, no settings, or a settings that is not an object (23514)", async () => {
+        const userId = await seedUser("ana@example.com");
+        const withoutMode: Record<string, unknown> = { ...ANSWER_SETTINGS };
+        delete withoutMode.answerMode;
+        const configurations: Record<string, object> = {
+            "no answerMode": { kind: "answer", version: 1, settings: withoutMode, fixed: FIXED },
+            "answerMode null": { kind: "answer", version: 1, settings: { ...ANSWER_SETTINGS, answerMode: null }, fixed: FIXED },
+            "no settings": { kind: "answer", version: 1, fixed: FIXED },
+            "settings a text": { kind: "answer", version: 1, settings: "structured", fixed: FIXED }
+        };
+
+        assert.equal(await refusalOf({ ...answerRow(userId, "insufficient_evidence", "structured"), structured_failure: "invalid_json" }), undefined, "the control");
+
+        for (const [label, configuration] of Object.entries(configurations)) {
+            assert.equal(await refusalOf({ ...answerRow(userId, "insufficient_evidence"), configuration: JSON.stringify(configuration), structured_failure: "invalid_json" }), "23514", label);
+        }
+
+        assert.equal(await count(), 1);
+    });
+
+    it("refuses negative tokens and character counts (23514), and accepts 0", async () => {
+        const userId = await seedUser("ana@example.com");
+        const columns = ["chat_prompt_estimate", "chat_prompt_tokens", "chat_eval_tokens", "answer_characters", "filtered_characters"];
+
+        for (const column of columns) {
+            assert.equal(await refusalOf({ ...answerRow(userId, "answered"), [column]: -1 }), "23514", `${column} = -1`);
+            assert.equal(await refusalOf({ ...answerRow(userId, "answered"), [column]: 0 }), undefined, `${column} = 0`);
+        }
+    });
+
+    it("refuses a negative chat time, NaN, and a time over an hour (23514), in each of the four chat times, and accepts the ends of the range", async () => {
+        const userId = await seedUser("ana@example.com");
+
+        for (const column of ["chat_ms", "chat_load_ms", "chat_prompt_ms", "chat_eval_ms"]) {
+            for (const value of [-0.01, "NaN", 3_600_000.01, "Infinity", "-Infinity"]) {
+                assert.equal(await refusalOf({ ...answerRow(userId, "answered"), [column]: value }), "23514", `${column} = ${String(value)}`);
+            }
+
+            assert.equal(await refusalOf({ ...answerRow(userId, "answered"), [column]: 0 }), undefined, `${column} = 0`);
+            assert.equal(await refusalOf({ ...answerRow(userId, "answered"), [column]: 3_600_000 }), undefined, `${column} = 3600000`);
+        }
+    });
+
+    it("refuses an unknown chat_finish or structured_failure (23514)", async () => {
+        const userId = await seedUser("ana@example.com");
+
+        for (const finish of ["load", "Stop", "", "stop "]) {
+            assert.equal(await refusalOf({ ...answerRow(userId, "answered"), chat_finish: finish }), "23514", `chat_finish ${JSON.stringify(finish)}`);
+        }
+
+        for (const reason of ["other", "", "Invalid_json", "the reply was not JSON"]) {
+            assert.equal(await refusalOf({ ...answerRow(userId, "insufficient_evidence", "structured"), structured_failure: reason }), "23514", `structured_failure ${JSON.stringify(reason)}`);
+        }
+
+        assert.equal(await refusalOf(answerRow(userId, "answered")), undefined);
+        assert.equal(await count(), 1);
+    });
+
+    it("refuses citations that are not an array (23514)", async () => {
+        const userId = await seedUser("ana@example.com");
+
+        for (const citations of ["{}", "\"F1\"", "null", "1", "{\"0\":\"F1\"}"]) {
+            assert.equal(await refusalOf({ ...answerRow(userId, "answered"), citations }), "23514", citations);
+        }
+
+        assert.equal(await refusalOf(answerRow(userId, "answered")), undefined);
+        assert.equal(await count(), 1);
+    });
+
+    it("refuses the API role every UPDATE of the thirteen answer columns (42501), and the row is unchanged", async () => {
+        const userId = await seedUser("ana@example.com");
+        const id = await insertRun(answerRow(userId, "answered"));
+        const read = async () => (await ownerPool.query("SELECT * FROM runs WHERE id = $1", [id])).rows;
+        const before = await read();
+
+        assert.equal(ANSWER_COLUMNS.length, 13);
+
+        for (const column of ANSWER_COLUMNS) {
+            assert.equal((await failureOf(() => pool.query(`UPDATE runs SET ${column} = ${column} WHERE id = $1`, [id])))?.code, "42501", column);
+        }
+
+        assert.deepEqual(await read(), before);
     });
 });
 

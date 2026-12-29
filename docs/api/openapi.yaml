@@ -1,13 +1,13 @@
 openapi: 3.1.0
 info:
   title: RAG Lab API
-  version: 0.6.0
+  version: 0.7.0
   description: |
     The API contract of RAG Lab for the frontend. Layer 1 (Foundations) added the health check; layer 2 (Accounts and
     authentication) added login, logout and the user endpoints; layer 3 (Configuration as data) added the
     configuration and profile endpoints; layer 4 (Documents and indexes) added the document and index endpoints;
     layer 5 (Retrieval) added the search of a document, the `questions` limits of the configuration and the
-    `documentId` of the dry run.
+    `documentId` of the dry run; layer 6 (Questions) added the answer to a question about a document.
     Every later layer adds its paths here, in the same change that adds them to the code.
 
     All paths start with `/v1`. Every response is JSON and carries `Cache-Control: no-store`.
@@ -62,6 +62,8 @@ tags:
     description: The indexes of a document (one per chunk size and embedding model), built in the background
   - name: Search
     description: Retrieval over one of the signed-in user's documents; each search stores a run
+  - name: Answers
+    description: Answers about one of the signed-in user's documents; each answer stores a run
 paths:
   /v1/health:
     get:
@@ -301,7 +303,7 @@ paths:
         "401":
           $ref: "#/components/responses/Unauthorized"
         "404":
-          description: The account no longer exists ("User not found"). Rare: the token check normally answers 401 first.
+          description: 'The account no longer exists ("User not found"). Rare: the token check normally answers 401 first.'
           content:
             application/json:
               schema:
@@ -576,8 +578,9 @@ paths:
         Still nothing is written, no model is called and no limit on questions is spent.
 
         `hash` is the hash of the full configuration (all eleven settings). It never equals the
-        `configurationHash` of a search run, which hashes the six retrieval settings and the kind only (see
-        `POST /v1/documents/{id}/search`).
+        `configurationHash` of a run: a search run hashes the six retrieval settings and the kind only (see
+        `POST /v1/documents/{id}/search`), and an answer run also hashes the kind and the fixed request values
+        (see `POST /v1/documents/{id}/ask`).
       requestBody:
         required: false
         content:
@@ -763,7 +766,7 @@ paths:
         "401":
           $ref: "#/components/responses/Unauthorized"
         "404":
-          description: The account no longer exists ("User not found"). Rare: the token check normally answers 401 first.
+          description: 'The account no longer exists ("User not found"). Rare: the token check normally answers 401 first.'
           content:
             application/json:
               schema:
@@ -1073,7 +1076,7 @@ paths:
             has control or text-direction characters, a text that is missing, not a string or too long, a setting
             outside its cap, an unknown field), or the text has no readable text after cleaning ("The document has no
             readable text", no `details`), or it is too long after cleaning ("Validation error", with `details`). A body
-            that is not valid JSON is also a 400, with a `message` and no `details`.
+            that is not valid JSON is also a 400, "The request body is not valid JSON", with no `details`.
           content:
             application/json:
               schema:
@@ -1209,7 +1212,7 @@ paths:
       security:
         - bearerAuth: []
       description: |
-        Retrieval only: there is no answer text yet. It embeds the question with the embedding model (with a fixed
+        Retrieval only: it gives no answer text (`POST /v1/documents/{id}/ask` does). It embeds the question with the embedding model (with a fixed
         instruction before it in the two instructed `retrievalMode` values), searches the
         document's ready index exactly (cosine similarity, the best `topK` chunks whose score is at least
         `minScore`) and returns those chunks, the matches, followed by their neighbors within `neighborWindow`.
@@ -1245,8 +1248,8 @@ paths:
         **Limits**, in the order they are checked. None of the refusals stores a run, and only a question that
         reached the model counts toward the day.
         1. 429 over `questions.perMinute` per user (10 by default), counted before the body is read, every request
-           included. The counter is by user id alone: logging out and in does not start it again. It is separate
-           from the counters of uploads and index creation.
+           included. The counter is by user id alone: logging out and in does not start it again. It is shared with
+           `POST /v1/documents/{id}/ask` and separate from the counters of uploads and index creation.
         2. 413 for a body over 16 kB. 400 for a body that does not pass validation.
         3. The configuration (404 or 400 for the profile, 500 for a profile at another configuration version),
            then 404 for the document, then 409 for an index that is not ready.
@@ -1447,6 +1450,258 @@ paths:
             The model server did not answer in time ("The model server did not answer in time"), or the time of the
             question ran out. No run is stored. A question whose embedding was already done still counts toward the
             day when the time ran out afterwards.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                message: The model server did not answer in time
+  /v1/documents/{id}/ask:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: The document's id (see `GET /v1/documents/{id}`).
+        schema:
+          type: string
+          format: uuid
+    post:
+      tags: [Answers]
+      operationId: askDocument
+      summary: Answer a question about a document
+      security:
+        - bearerAuth: []
+      description: |
+        Searches the document like `POST /v1/documents/{id}/search` and then asks the answer model (`qwen3.5:4b`)
+        about the fragments it found. It stores one run and returns it with the answer. The answer comes whole, not
+        as a stream, and the request can take most of `questions.maxSeconds`.
+
+        **The answer is plain text.** Never render it as HTML or Markdown, and never load or follow its links or
+        images automatically: a document can hold an address that the model repeats, and loading it could send the
+        question or parts of the document to whoever planted it. `answerHasLinks` warns when the text holds a link,
+        an image or markup; `false` is a heuristic, not a guarantee. The text is never changed for this.
+
+        **Configuration.** Resolved like `POST /v1/configuration/resolve`; all eleven settings apply and may be in
+        `overrides`. `configuration` in the answer is `{ kind: "answer", version, settings, fixed }` and
+        `configurationHash` is the SHA-256 of its canonical JSON. It equals neither the resolve `hash` nor the hash
+        of a search run. A client never sends a configuration, a hash or a fixed value. The index searched is the one
+        at the resolved `chunkSize` and `embeddingModel`; it must be `ready`, and nothing is built.
+
+        **What the model gets.** A fixed system text for `answerLanguage` and `answerMode`, and one user message of
+        JSON holding the question and, for each fragment, its id, the filename, the chunk number and the text.
+        Invisible characters are removed from the question, the filename and the chunks first, and every `<` is
+        escaped. The question is embedded as typed (after trimming). The request has no tools.
+
+        **Statuses.** `answered`; `insufficient_evidence` (the model answered with the fallback sentence, or a
+        structured reply said it cannot answer or broke its contract); `no_match` (no chunk reached `minScore`: the
+        model is not asked and the answer is the fallback sentence). All three are a 200 with a stored run.
+
+        **Citations.** `citations` lists the ids among the fragments returned that the answer cites in brackets.
+        `citationsValid` is true when there is at least one, every cited id exists and none is turned into a link. It
+        does not say that the fragment supports the claim. In `structured` mode an answer that fails this check is
+        `insufficient_evidence`; in `baseline` mode it stays `answered` with `citationsValid: false`.
+
+        **Limits and order of the checks.** No refusal or failure stores a run.
+        1. 429 over `questions.perMinute` per user, one counter shared with `/search`, counted before the body is
+           read.
+        2. 413 for a body over 16 kB. 400 for a body that does not pass validation.
+        3. The configuration (404 or 400 for the profile, 500 for a profile at another configuration version),
+           404 for the document, 409 for an index that is not ready.
+        4. 400 "The question has no readable text" when nothing is left of it after the invisible characters are
+           removed.
+        5. 400 when the largest prompt this index and configuration could give, estimated, plus `maxTokens`, does
+           not fit the model's context of 8192 tokens. This does not depend on what the search finds.
+        6. 409 when the user already has a question in progress; 503 when too many questions are waiting; 429 over
+           `questions.maxPerDay` in the last 24 hours (searches and answers together).
+        7. 503 "The server is busy" when the model's turn did not come in time (also possible while the server
+           loads its models after a start).
+        8. The embedding: 503, 504 or 500. These do not count toward the day.
+        9. From here the question counts toward the day, whatever happens: the search of the index, and 404 or 409
+           if the document or index was deleted meanwhile and nothing matched; then the chat: 400 when the model
+           server refuses the prompt for the context size, 500, 503 or 504.
+
+        A client that hangs up takes the question out of the line, or stops the model's work; it counts if the
+        request had already been sent to the model.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AnswerRequest"
+            example:
+              question: Who is the narrator?
+              overrides:
+                answerLanguage: en
+      responses:
+        "200":
+          description: The run was stored; read `data.status`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AnswerRunResponse"
+              example:
+                success: true
+                message: Question answered successfully
+                data:
+                  id: 9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d
+                  kind: answer
+                  status: answered
+                  answer: The narrator is the lighthouse keeper [F1].
+                  answerHiddenCharacters: 0
+                  answerHasLinks: false
+                  filteredCharacters: 0
+                  citations: [F1]
+                  citationsValid: true
+                  structuredFailure: null
+                  finishReason: stop
+                  documentId: 7c1d9e2a-3b4f-4a5d-8e6f-0a1b2c3d4e5f
+                  indexId: 5e4d3c2b-1a09-4f8e-9d7c-6b5a4f3e2d1c
+                  profileId: null
+                  configuration:
+                    kind: answer
+                    version: 1
+                    settings:
+                      chunkSize: 1000
+                      embeddingModel: qwen3-embedding:0.6b
+                      retrievalMode: vector
+                      topK: 3
+                      minScore: 0.3
+                      neighborWindow: 1
+                      smallModel: qwen3.5:4b
+                      temperature: 0
+                      maxTokens: 1024
+                      answerLanguage: en
+                      answerMode: baseline
+                    fixed:
+                      numCtx: 8192
+                      seed: 42
+                      think: false
+                      promptId: answer-prompt-v1
+                  configurationHash: 0000000000000000000000000000000000000000000000000000000000000000
+                  fragments:
+                    - id: F1
+                      chunkIndex: 12
+                      text: The text of the chunk that matched.
+                      retrieval: match
+                      score: 0.71
+                      hiddenCharacters: 0
+                  tokens:
+                    embedding: 9
+                    chatPrompt: 216
+                    chatEval: 14
+                    chatPromptEstimate: 223
+                  timings:
+                    waitMs: 0.41
+                    embeddingMs: 40.2
+                    retrievalMs: 3.1
+                    chatMs: 950.4
+                    totalMs: 1002.6
+                    model:
+                      loadMs: 5.1
+                      promptMs: 120.3
+                      evalMs: 800.7
+                  createdAt: "2026-12-29T12:10:00.000Z"
+        "400":
+          description: |
+            The body does not pass validation ("Validation error", with `details`: the question rules of the search,
+            a setting outside its cap, an unknown setting or field), the stored settings of the profile are outside
+            today's caps ("The configuration is not valid"), the question has no readable text, or the prompt does
+            not fit the model's context. The first context message is refused before anything is spent; the second
+            comes from the model server, after the question was counted.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              examples:
+                noReadableText:
+                  value:
+                    message: The question has no readable text
+                budget:
+                  value:
+                    message: "The configuration does not fit the model's context of 8192 tokens: the prompt may take 30000 and maxTokens is 1024. Lower topK, neighborWindow, chunkSize or maxTokens, or upload the document with a shorter filename"
+                refusedByModel:
+                  value:
+                    message: "The prompt does not fit the model's context. Lower topK, neighborWindow, chunkSize or maxTokens"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: '"Profile not found" or "Document not found" (also the document deleted while the question was being embedded).'
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                message: Document not found
+        "409":
+          description: |
+            "This document has no ready index for chunk size N", or "You already have a question in progress, please
+            wait for it to finish".
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              examples:
+                noReadyIndex:
+                  value:
+                    message: This document has no ready index for chunk size 1000
+                questionInProgress:
+                  value:
+                    message: You already have a question in progress, please wait for it to finish
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "429":
+          description: The per-minute limit ("Too many requests, please try again later", with `Retry-After`) or the day's ("You have reached the daily limit of questions, please try again later").
+          headers:
+            RateLimit:
+              $ref: "#/components/headers/RateLimit"
+            RateLimit-Policy:
+              $ref: "#/components/headers/RateLimitPolicy"
+            Retry-After:
+              $ref: "#/components/headers/RetryAfter"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              examples:
+                requestLimit:
+                  value:
+                    message: Too many requests, please try again later
+                daily:
+                  value:
+                    message: You have reached the daily limit of questions, please try again later
+        "500":
+          description: |
+            "Internal server error": the model server answered with an error or with something this API cannot use (a
+            malformed or oversized answer, one with no visible text), or an unexpected failure. No run is stored. It
+            counts toward the day when it happens after the embedding.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                message: Internal server error
+        "503":
+          description: |
+            "The server is busy, please try again in a few minutes", "The model server is not available" or the
+            database's message. A model server that fails at the chat, after the embedding, still counts.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              examples:
+                busy:
+                  value:
+                    message: The server is busy, please try again in a few minutes
+                modelServer:
+                  value:
+                    message: The model server is not available
+                database:
+                  value:
+                    message: The database is not available, please try again later
+        "504":
+          description: |
+            "The model server did not answer in time", or the question's time ran out. No run is stored; after the
+            embedding the question counts.
           content:
             application/json:
               schema:
@@ -1817,7 +2072,7 @@ components:
           $ref: "#/components/schemas/User"
         token:
           type: string
-          description: A token for the `Authorization: Bearer` header. Replaces any earlier token of this user.
+          description: 'A token for the `Authorization: Bearer` header. Replaces any earlier token of this user.'
     UserResponse:
       type: object
       required: [success, message, data]
@@ -1851,7 +2106,7 @@ components:
             type: string
           description: |
             One entry per problem; present for validation errors only. An entry can hold text the client sent (an unknown
-            setting's key, cut to its first 64 characters and an ellipsis; an unknown top-level field's key, whole), so
+            setting's key or an unknown top-level field's key, each cut to its first 64 characters and an ellipsis), so
             render it as text, never as HTML.
     Settings:
       type: object
@@ -2053,7 +2308,7 @@ components:
               description: The most builds all users together may start in the last 24 hours. A user who finds it used up gets a 429 although their own limit is not.
         questions:
           type: object
-          description: The limits on questions (searches today, answers in a later layer).
+          description: The limits on questions; searches and answers count together.
           required: [perMinute, maxPerDay, maxSeconds, maxCharacters]
           properties:
             perMinute:
@@ -2095,7 +2350,7 @@ components:
           description: |
             SHA-256 in lowercase hex of the canonical JSON of the snapshot (keys sorted at every level, no spaces,
             UTF-8). The profile id and the dates are not part of it. An identifier, not a security control. It covers
-            all eleven settings, so it never equals the `configurationHash` of a search run.
+            all eleven settings and no `kind` or `fixed`, so it never equals the `configurationHash` of a run.
         index:
           description: |
             Present only when the request had a `documentId`: the index of that document at the resolved `chunkSize`
@@ -2431,7 +2686,7 @@ components:
           type: string
           minLength: 1
           maxLength: 1000
-          description: The question, 1 to 1000 characters after trimming (`questions.maxCharacters`). The length limit, the stored hash and the stored length are over the trimmed question alone. What is embedded depends on `retrievalMode`: the trimmed question as it is for `vector`, or the question after a fixed instruction for the two instructed modes (see `Settings.retrievalMode`).
+          description: 'The question, 1 to 1000 characters after trimming (`questions.maxCharacters`). The length limit, the stored hash and the stored length are over the trimmed question alone. What is embedded depends on `retrievalMode`: the trimmed question as it is for `vector`, or the question after a fixed instruction for the two instructed modes (see `Settings.retrievalMode`).'
         profileId:
           type: string
           format: uuid
@@ -2566,6 +2821,208 @@ components:
           type: string
         data:
           $ref: "#/components/schemas/SearchRun"
+    AnswerRequest:
+      type: object
+      additionalProperties: false
+      required: [question]
+      properties:
+        question:
+          type: string
+          minLength: 1
+          maxLength: 1000
+          description: 1 to 1000 characters after trimming. It must hold something a person can read once invisible characters are removed.
+        profileId:
+          type: string
+          format: uuid
+          description: The profile to start from, one of the caller's own.
+        overrides:
+          $ref: "#/components/schemas/SettingsInput"
+    AnswerSnapshot:
+      type: object
+      description: What an answer ran with, and what its hash covers.
+      required: [kind, version, settings, fixed]
+      properties:
+        kind:
+          type: string
+          const: answer
+        version:
+          type: integer
+        settings:
+          $ref: "#/components/schemas/Settings"
+        fixed:
+          type: object
+          description: The values of the request to the model that are not settings.
+          required: [numCtx, seed, think, promptId]
+          properties:
+            numCtx:
+              type: integer
+              const: 8192
+            seed:
+              type: integer
+              const: 42
+            think:
+              type: boolean
+              const: false
+            promptId:
+              type: string
+              description: Names the fixed prompt texts; a change to any of them takes a new id.
+    AnswerFragment:
+      allOf:
+        - $ref: "#/components/schemas/Fragment"
+        - type: object
+          required: [hiddenCharacters]
+          properties:
+            hiddenCharacters:
+              type: integer
+              minimum: 0
+              description: How many characters of this chunk were kept from the model (removed or turned into a space). `text` is the stored text, hidden characters included.
+    AnswerRun:
+      type: object
+      description: One answer. The run stores no question, answer or fragment text.
+      required:
+        - id
+        - kind
+        - status
+        - answer
+        - answerHiddenCharacters
+        - answerHasLinks
+        - filteredCharacters
+        - citations
+        - citationsValid
+        - structuredFailure
+        - finishReason
+        - documentId
+        - indexId
+        - profileId
+        - configuration
+        - configurationHash
+        - fragments
+        - tokens
+        - timings
+        - createdAt
+      properties:
+        id:
+          type: string
+          format: uuid
+        kind:
+          type: string
+          const: answer
+        status:
+          type: string
+          enum: [answered, insufficient_evidence, no_match]
+        answer:
+          type: string
+          description: Plain text, never HTML or Markdown. The fallback sentence of the answer language when there is no answer to give.
+        answerHiddenCharacters:
+          type: integer
+          minimum: 0
+          description: Invisible characters removed from what the model wrote (0 for the fallback that replaces a structured reply).
+        answerHasLinks:
+          type: boolean
+          description: The answer holds a link, an image or markup. A heuristic; `false` is not a guarantee.
+        filteredCharacters:
+          type:
+            - integer
+            - "null"
+          description: Characters kept out of the prompt, from the question, the filename and the fragments; null when the model was not asked.
+        citations:
+          type: array
+          items:
+            type: string
+          description: Cited ids among the fragments returned; empty unless `answered`.
+        citationsValid:
+          type:
+            - boolean
+            - "null"
+          description: The cited ids exist and are not links (not that the fragment supports the claim). Null unless `answered`.
+        structuredFailure:
+          type:
+            - string
+            - "null"
+          enum: [invalid_json, invalid_shape, empty_answer, invalid_citations, null]
+          description: Why a structured reply was replaced by the fallback; null otherwise.
+        finishReason:
+          type:
+            - string
+            - "null"
+          enum: [stop, length, null]
+          description: "`length`: cut at `maxTokens`. Null when the model was not asked."
+        documentId:
+          type: string
+          format: uuid
+        indexId:
+          type: string
+          format: uuid
+        profileId:
+          type:
+            - string
+            - "null"
+          format: uuid
+        configuration:
+          $ref: "#/components/schemas/AnswerSnapshot"
+        configurationHash:
+          type: string
+          pattern: "^[0-9a-f]{64}$"
+        fragments:
+          type: array
+          items:
+            $ref: "#/components/schemas/AnswerFragment"
+        tokens:
+          type: object
+          required: [embedding, chatPrompt, chatEval, chatPromptEstimate]
+          properties:
+            embedding:
+              type: integer
+            chatPrompt:
+              type: [integer, "null"]
+              description: The prompt tokens the model server counted.
+            chatEval:
+              type: [integer, "null"]
+              description: The tokens it generated.
+            chatPromptEstimate:
+              type: [integer, "null"]
+              description: The prompt tokens estimated before the chat.
+        timings:
+          type: object
+          description: Milliseconds, with two decimals. The chat fields are null when the model was not asked.
+          required: [waitMs, embeddingMs, retrievalMs, chatMs, totalMs, model]
+          properties:
+            waitMs:
+              type: number
+            embeddingMs:
+              type: number
+            retrievalMs:
+              type: number
+            chatMs:
+              type: [number, "null"]
+              description: The chat as the API measured it.
+            totalMs:
+              type: number
+            model:
+              type: object
+              description: The model server's own times of the chat.
+              required: [loadMs, promptMs, evalMs]
+              properties:
+                loadMs:
+                  type: [number, "null"]
+                promptMs:
+                  type: [number, "null"]
+                evalMs:
+                  type: [number, "null"]
+        createdAt:
+          type: string
+          format: date-time
+    AnswerRunResponse:
+      type: object
+      required: [success, message, data]
+      properties:
+        success:
+          type: boolean
+          const: true
+        message:
+          type: string
+        data:
+          $ref: "#/components/schemas/AnswerRun"
   responses:
     Unauthorized:
       description: |
@@ -2587,7 +3044,8 @@ components:
     ValidationError:
       description: |
         The body does not pass validation ("Validation error"). `details` has one sentence per problem. Unknown
-        fields are refused. A body that is not valid JSON is also a 400, with a `message` and no `details`.
+        fields are refused. A body that is not valid JSON is also a 400, "The request body is not valid JSON", with no
+        `details`.
       content:
         application/json:
           schema:
@@ -2610,7 +3068,7 @@ components:
         problem of the body is listed: a name that is empty, too long or has invisible characters, a setting outside its
         cap or sent as text, a setting this version does not have ("Unknown setting: <key>", the key cut to 64
         characters), an unknown field, an empty body on PATCH ("At least one field must be provided"). A body that is
-        not valid JSON is also a 400, with a `message` and no `details`.
+        not valid JSON is also a 400, "The request body is not valid JSON", with no `details`.
       content:
         application/json:
           schema:
@@ -2709,7 +3167,7 @@ components:
     PayloadTooLarge:
       description: |
         The body is over the limit of its route ("request entity too large"). It is refused before it is parsed. The
-        limit is 16 kB on the configuration, profile, index and search routes. On `POST /v1/documents` it is 3 bytes per
+        limit is 16 kB on the configuration, profile, index, search and ask routes. On `POST /v1/documents` it is 3 bytes per
         allowed character plus 16 kB (about 3 MB with the default of 1,000,000 characters).
       content:
         application/json:
@@ -2733,7 +3191,8 @@ components:
         address, any path), the limit of the route (health checks, logins, failed logins, password changes, account
         creations) or the per-user limit of protected paths (120 per minute). Wait `Retry-After` seconds. The upload
         and index-building routes have limits of their own and a few more 429 messages: see `IndexBuildLimit`. The
-        search route has its own too, and the day's limit of questions: see `POST /v1/documents/{id}/search`.
+        search and ask routes share a limit of their own, and the day's limit of questions: see
+        `POST /v1/documents/{id}/search` and `POST /v1/documents/{id}/ask`.
       headers:
         RateLimit:
           $ref: "#/components/headers/RateLimit"

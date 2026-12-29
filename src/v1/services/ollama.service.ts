@@ -1,6 +1,9 @@
+import { ANSWER_NUM_CTX, ANSWER_SEED, ANSWER_THINK, STRUCTURED_ANSWER_FORMAT } from "../config/answers.config.js";
 import { EMBEDDING_BATCH_SIZE, EMBEDDING_DIMENSIONS, FLOAT4_MAX } from "../config/indexing.config.js";
-import { MAX_OLLAMA_ANSWER_BYTES, MAX_REPORTED_TOKENS, OLLAMA_BASE_URL } from "../config/ollama.config.js";
+import { MAX_OLLAMA_ANSWER_BYTES, MAX_REPORTED_DURATION_NS, MAX_REPORTED_TOKENS, OLLAMA_BASE_URL } from "../config/ollama.config.js";
+import type { ChatMessage, ChatResult } from "../types/answers.type.js";
 import { MalformedModelAnswerError } from "../utils/malformedModelAnswerError.util.js";
+import { ModelContextOverflowError } from "../utils/modelContextOverflowError.util.js";
 import { ModelTimeoutError } from "../utils/modelTimeoutError.util.js";
 import { ModelUnavailableError } from "../utils/modelUnavailableError.util.js";
 import { readLimitedText } from "../utils/readLimitedText.util.js";
@@ -22,11 +25,21 @@ interface EmbedResult {
     promptTokens: number;
 }
 
+interface ChatRequestOptions extends RequestOptions {
+    // the two settings of a question that go to the model
+    temperature: number;
+    maxTokens: number;
+    // makes Ollama return valid JSON (structured mode only)
+    format?: typeof STRUCTURED_ANSWER_FORMAT;
+}
+
 interface OllamaRequest {
     method: "GET" | "POST";
     path: string;
     // sent as JSON; a GET has none
     body?: unknown;
+    // for a chat only: the body of a 400 is looked at, to tell a prompt that does not fit the context from another refusal
+    detectsContextOverflow?: boolean;
 }
 
 // The text of an error answer to a GET shown in the message: 200 characters, read from at most 800 bytes. slice(0, 200) counts
@@ -34,6 +47,11 @@ interface OllamaRequest {
 // enough for 200 units and 800 leaves room.
 const ERROR_DETAIL_MAX_CHARACTERS = 200;
 const ERROR_BODY_MAX_BYTES = 4 * ERROR_DETAIL_MAX_CHARACTERS;
+
+// How long the body of a chat's 400 is waited for (it is read to at most ERROR_BODY_MAX_BYTES), and what Ollama writes in it
+// when the prompt does not fit the context
+const ERROR_BODY_DEADLINE_MS = 1000;
+const CONTEXT_OVERFLOW_TEXT = /context size/i;
 
 // The same message for a declared length over the limit and for a body cut at it; it never has text of the body
 const OVER_LIMIT_MESSAGE = `Ollama answered with a body larger than ${MAX_OLLAMA_ANSWER_BYTES} bytes`;
@@ -53,6 +71,30 @@ const isModelList = (value: unknown): value is { models: { name: string }[] } =>
     && "models" in value && Array.isArray(value.models)
     && value.models.every((model: unknown) => typeof model === "object" && model !== null && "name" in model && typeof model.name === "string");
 
+const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
+
+// an integer from 0 to what an integer column holds: it is stored as it is, and a bigger one is the model server's fault
+const isTokenCount = (value: unknown): value is number =>
+    typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= MAX_REPORTED_TOKENS;
+
+// a time as Ollama writes it: whole nanoseconds, up to what the timing columns take
+const isDuration = (value: unknown): value is number =>
+    typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= MAX_REPORTED_DURATION_NS;
+
+// milliseconds with two decimals
+const toMilliseconds = (nanoseconds: number): number => Math.round(nanoseconds / 10_000) / 100;
+
+// whether the body of an error answer is a JSON object whose text `error` says that the context size is not enough
+const saysContextOverflow = (text: string): boolean => {
+    try {
+        const body: unknown = JSON.parse(text);
+
+        return isRecord(body) && typeof body.error === "string" && CONTEXT_OVERFLOW_TEXT.test(body.error);
+    } catch {
+        return false;
+    }
+};
+
 // Sends one request to Ollama and returns its JSON body. Expected failures are errors with messages that are safe to
 // show: RequestCancelledError when the caller's signal aborted (also one that was aborted before the call, which sends
 // nothing), ModelUnavailableError (503) when Ollama cannot be reached or its answer is cut in the middle of the body (the
@@ -62,14 +104,40 @@ const isModelList = (value: unknown): value is { models: { name: string }[] } =>
 //
 // The body is never read without a limit. A Content-Length over MAX_OLLAMA_ANSWER_BYTES is refused before reading; a body
 // without one (chunked) is read as a stream and cut when it passes the limit. Both are a MalformedModelAnswerError whose
-// message has no text of the body. The body of a non-OK answer is read only for a GET, at most 800 bytes (the 200 characters
-// shown, at up to 4 bytes each); that of a POST is cancelled unread.
-const requestOllama = async ({ method, path, body }: OllamaRequest, { timeoutMs, signal }: RequestOptions): Promise<unknown> => {
+// message has no text of the body. The body of a non-OK answer is shown only for a GET, at most 800 bytes (the 200 characters
+// shown, at up to 4 bytes each); that of a POST is cancelled unread, with one bounded exception: the 400 of a chat
+// (detectsContextOverflow) is read, at most 800 bytes and for at most ERROR_BODY_DEADLINE_MS, and only to know whether it is a
+// ModelContextOverflowError. Nothing of its text goes into an error, a log or a response.
+const requestOllama = async ({ method, path, body, detectsContextOverflow }: OllamaRequest, { timeoutMs, signal }: RequestOptions): Promise<unknown> => {
     if (signal?.aborted) {
         throw new RequestCancelledError();
     }
 
     const timeout = AbortSignal.timeout(timeoutMs);
+    // gives up on the body of an error answer: cancel() cannot stop a body that a reader holds, so fetch's own signal does
+    const errorBodyDeadline = new AbortController();
+    const signals = [timeout, errorBodyDeadline.signal, ...(signal ? [signal] : [])];
+
+    // throws ModelContextOverflowError when the answer's body says so; a body that is too large, too slow or cut says nothing
+    const rejectContextOverflow = async (response: Response): Promise<void> => {
+        const timer = setTimeout(() => errorBodyDeadline.abort(), ERROR_BODY_DEADLINE_MS);
+
+        try {
+            const { text, overLimit } = await readLimitedText(response.body, ERROR_BODY_MAX_BYTES);
+
+            if (!overLimit && saysContextOverflow(text)) {
+                throw new ModelContextOverflowError();
+            }
+        } catch (error) {
+            // the caller's abort and the call's timeout keep their own errors; any other failure to read is the timer above or
+            // a connection cut in the middle, and the answer stays the 400 it was
+            if (error instanceof ModelContextOverflowError || signal?.aborted || timeout.aborted) {
+                throw error;
+            }
+        } finally {
+            clearTimeout(timer);
+        }
+    };
 
     try {
         // A redirect is not followed: a model server that redirects is misconfigured or has been taken over, and
@@ -77,7 +145,7 @@ const requestOllama = async ({ method, path, body }: OllamaRequest, { timeoutMs,
         // below like any other error answer.
         const response = await fetch(`${OLLAMA_BASE_URL}${path}`, {
             method,
-            signal: signal ? AbortSignal.any([timeout, signal]) : timeout,
+            signal: AbortSignal.any(signals),
             redirect: "manual",
             ...(body === undefined ? {} : { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) })
         });
@@ -89,8 +157,13 @@ const requestOllama = async ({ method, path, body }: OllamaRequest, { timeoutMs,
                 throw new Error(`Ollama answered HTTP ${response.status}: ${text.slice(0, ERROR_DETAIL_MAX_CHARACTERS)}`);
             }
 
-            // the body is not read, and the connection is let go
-            await cancelBody(response.body);
+            if (detectsContextOverflow && response.status === 400) {
+                await rejectContextOverflow(response);
+            } else {
+                // the body is not read, and the connection is let go
+                await cancelBody(response.body);
+            }
+
             throw new Error(`Ollama answered HTTP ${response.status}`);
         }
 
@@ -220,10 +293,82 @@ export const embedTextsService = async (model: string, texts: string[], options:
 
     const promptTokens = "prompt_eval_count" in body ? body.prompt_eval_count : undefined;
 
-    // an integer from 0 to what an integer column holds: it is stored as it is, and a bigger one is the model server's fault
-    if (typeof promptTokens !== "number" || !Number.isSafeInteger(promptTokens) || promptTokens < 0 || promptTokens > MAX_REPORTED_TOKENS) {
+    if (!isTokenCount(promptTokens)) {
         throw new MalformedModelAnswerError("Ollama must return the number of tokens it embedded");
     }
 
     return { embeddings: vectors, promptTokens };
+};
+
+// Asks the model (POST /api/chat) and returns its whole answer at once, with its token counts, why it stopped and its times,
+// so the caller can store them. The request is the evaluated one: thinking off, a fixed seed and context size, and no tools.
+// truncate and shift are false, so a prompt that does not fit in the context is an error answer and never a silently cut one.
+// message.thinking is never read. An answer that does not have exactly that shape is a MalformedModelAnswerError, whose
+// message has nothing of the answer. That error answer for a prompt that does not fit is a ModelContextOverflowError (400).
+export const chatService = async (model: string, messages: ChatMessage[], options: ChatRequestOptions): Promise<ChatResult> => {
+    const body = await requestOllama({
+        method: "POST",
+        path: "/api/chat",
+        detectsContextOverflow: true,
+        body: {
+            model,
+            messages,
+            stream: false,
+            think: ANSWER_THINK,
+            options: { temperature: options.temperature, seed: ANSWER_SEED, num_ctx: ANSWER_NUM_CTX, num_predict: options.maxTokens },
+            truncate: false,
+            shift: false,
+            ...(options.format === undefined ? {} : { format: options.format })
+        }
+    }, options);
+
+    if (!isRecord(body) || !isRecord(body.message) || typeof body.message.content !== "string") {
+        throw new MalformedModelAnswerError("Ollama must return a message with its content");
+    }
+
+    const content = body.message.content.trim();
+
+    if (content === "") {
+        throw new MalformedModelAnswerError("Ollama returned no answer text");
+    }
+
+    const { done, done_reason: finishReason, prompt_eval_count: promptTokens, eval_count: evalTokens } = body;
+
+    if (done !== true || (finishReason !== "stop" && finishReason !== "length")) {
+        throw new MalformedModelAnswerError("Ollama did not finish the answer");
+    }
+
+    if (!isTokenCount(promptTokens) || !isTokenCount(evalTokens)) {
+        throw new MalformedModelAnswerError("Ollama must return the number of tokens of the chat");
+    }
+
+    const { load_duration: load, prompt_eval_duration: promptEval, eval_duration: evaluation } = body;
+
+    if (!isDuration(load) || !isDuration(promptEval) || !isDuration(evaluation)) {
+        throw new MalformedModelAnswerError("Ollama must return the times of the chat");
+    }
+
+    return {
+        content,
+        promptTokens,
+        evalTokens,
+        finishReason,
+        loadMs: toMilliseconds(load),
+        promptMs: toMilliseconds(promptEval),
+        evalMs: toMilliseconds(evaluation)
+    };
+};
+
+// Loads the model into Ollama's memory without generating anything (a chat with no messages), with the context size of an
+// answer, because another one would make Ollama load the model again. The answer to a load has no counts and no times.
+export const loadChatModelService = async (model: string, options: RequestOptions): Promise<void> => {
+    const body = await requestOllama({
+        method: "POST",
+        path: "/api/chat",
+        body: { model, messages: [], stream: false, think: ANSWER_THINK, options: { seed: ANSWER_SEED, num_ctx: ANSWER_NUM_CTX } }
+    }, options);
+
+    if (!isRecord(body) || body.done !== true || body.done_reason !== "load") {
+        throw new MalformedModelAnswerError("Ollama did not confirm that it loaded the model");
+    }
 };

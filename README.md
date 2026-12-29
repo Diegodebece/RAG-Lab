@@ -4,13 +4,13 @@ A RAG API built by a team of Claude Code agents. It answers questions about uplo
 
 The design, with every decision and its reason, is in [docs/design.md](docs/design.md); the architecture and the decisions taken while building are in [docs/project-guide.md](docs/project-guide.md).
 
-> **Status:** layer 5 of 13, the retrieval endpoint, is built on top of layer 4 (Documents and indexes), layer 3 (Configuration as data), layer 2 (Accounts and authentication) and layer 1 (Foundations): `POST /v1/documents/:id/search` embeds a question, searches a ready index exactly and returns the matching fragments with their neighbors, and stores one run for each search; a retrieval-only harness (`npm run eval:retrieval`) measures recall and latency through the API. There are no answers yet (layer 6). Layer 4 lets a user upload a document as text, and the API cuts it in chunks, embeds them with `qwen3-embedding:0.6b` in a background queue and stores the vectors, one index per chunk size. Layer 3 gave the settings users may change with their caps, a default profile in the database, each user's own profiles, and a resolver that turns them into one configuration with a hash. Layer 2 gave accounts created by an admin, login and logout, tokens that can be revoked, the low-privilege database role of the API and the limits of the account routes. The order of the layers is in the [design](docs/design.md#13-build-order).
+> **Status:** layer 6 of 13, questions, is built: `POST /v1/documents/:id/ask` answers a question about one of your documents with `qwen3.5:4b`, citing the fragments it used, and stores one run for each answer. It builds on layer 5, the retrieval endpoint, which is built on top of layer 4 (Documents and indexes), layer 3 (Configuration as data), layer 2 (Accounts and authentication) and layer 1 (Foundations): `POST /v1/documents/:id/search` embeds a question, searches a ready index exactly and returns the matching fragments with their neighbors, and stores one run for each search; a retrieval-only harness (`npm run eval:retrieval`) measures recall and latency through the API. Layer 4 lets a user upload a document as text, and the API cuts it in chunks, embeds them with `qwen3-embedding:0.6b` in a background queue and stores the vectors, one index per chunk size. Layer 3 gave the settings users may change with their caps, a default profile in the database, each user's own profiles, and a resolver that turns them into one configuration with a hash. Layer 2 gave accounts created by an admin, login and logout, tokens that can be revoked, the low-privilege database role of the API and the limits of the account routes. The order of the layers is in the [design](docs/design.md#13-build-order).
 
 ## Requirements
 
 - Node.js 22.18 or later
 - Docker Desktop (runs PostgreSQL 17 with pgvector)
-- Ollama with `qwen3.5:4b` and `qwen3-embedding:0.6b` (`gpt-oss:20b` joins in layer 8). Indexing a document uses the embedding model `qwen3-embedding:0.6b`; without it (or without Ollama running) an uploaded document's index fails or waits
+- Ollama with `qwen3.5:4b` and `qwen3-embedding:0.6b` (`gpt-oss:20b` joins in layer 8). Answers need `qwen3.5:4b`. Indexing a document uses the embedding model `qwen3-embedding:0.6b`; without it (or without Ollama running) an uploaded document's index fails or waits
 
 ## Setup
 
@@ -140,6 +140,10 @@ Invoke-RestMethod -Method Post -Uri http://127.0.0.1:3000/v1/users -Headers @{ A
 
 Then put `RAG_LAB_EVAL_EMAIL` and `RAG_LAB_EVAL_PASSWORD` in `.env`.
 
+### An existing checkout (after layer 6 is merged)
+
+Run `npm run migrate` (step 9). It applies `010_answer_runs.sql`, which lets `runs` hold answers; the server refuses to start while it is pending. There are no new variables. Make sure `qwen3.5:4b` is installed (`ollama list`), because `POST /v1/documents/:id/ask` answers with it. When the server starts it loads both models into Ollama's memory in the background; if that fails it only logs a warning.
+
 ## Scripts
 
 | Script | What it does |
@@ -231,6 +235,7 @@ All paths start with `/v1`. Protected endpoints need the header `Authorization: 
 | `GET /documents/:id/indexes/:indexId` | Token | The state of an index: `status` (`queued`, `indexing`, `ready`, `failed`), progress, tokens, place in the queue. Poll it every 2 to 3 seconds |
 | `DELETE /documents/:id/indexes/:indexId` | Token | Deletes the index (this is how a build is cancelled) |
 | `POST /documents/:id/search` | Token | Body `{ question, profileId?, overrides? }` (`overrides` holds only the six retrieval settings); embeds the question, searches the ready index of the resolved chunk size exactly and answers `200` with the `fragments` (matches and their neighbors), the configuration it ran with and its hash, the embedding tokens and the timings. It stores one run. `404` for a document that is not the caller's; `409` when the document has no ready index at that size, or the user already has a question in progress; `429` over `QUESTIONS_PER_MINUTE` or the day's `MAX_QUESTIONS_PER_DAY`; `503` when the server is busy or the model server is down; `504` when the model server was too slow |
+| `POST /documents/:id/ask` | Token | Body `{ question, profileId?, overrides? }` (`overrides` may hold all eleven settings); searches like `/search`, asks `qwen3.5:4b` about the fragments and answers `200` with the `answer`, its `status` (`answered`, `insufficient_evidence` or `no_match`), its citations and the fragments, and stores one run. `400` also for a question with no readable text, or a prompt that does not fit the model's context; the other refusals as for a search. The answer is plain text: never render it as HTML or Markdown |
 
 Numbers in settings must be JSON numbers, never text, and a value outside its cap is refused, never rounded or clamped. Successful responses look like `{ success: true, message, data }`; errors look like `{ message }`, with `details` for validation errors. While the database cannot be reached, every endpoint except `GET /health` answers `503`.
 
@@ -244,7 +249,7 @@ A user may keep at most `MAX_PROFILES_PER_USER` profiles (default 20, range 1 to
 
 Documents and indexes (layer 4) have their own limits, all optional and each with a range (the two request limits are counted in memory and reset when the API restarts; the others are counted in the database): `MAX_DOCUMENTS_PER_USER` (3), `MAX_DOCUMENT_CHARACTERS` (1,000,000, at most 5,000,000; the upload body limit follows from it, 3 bytes per character plus 16 kB), `UPLOAD_REQUESTS_PER_MINUTE` (5, also the limit of `POST /documents/:id/indexes`, with its own counter), `MAX_ACTIVE_INDEX_BUILDS_PER_USER` (1), `MAX_QUEUED_INDEX_BUILDS` (20, counts the builds waiting, all users together), `MAX_INDEX_BUILDS_PER_DAY` (6 per user, over the last 24 hours, uploads included; deleting does not give a build back), `MAX_INDEX_BUILDS_PER_DAY_TOTAL` (100, all users together) and `OLLAMA_TIMEOUT_MS` (120000, how long one request to Ollama may take). An answer of Ollama over about 468 KiB (`MAX_OLLAMA_ANSWER_BYTES`, 479,296 bytes) is refused as malformed; the cap is derived from the batch and vector sizes in `src/v1/config/ollama.config.ts`, not a setting. The indexing worker runs inside the API process, started by `server.ts` once the database check has passed, and builds one index at a time; nothing is deleted automatically.
 
-Questions (layer 5) have four optional variables, each with a range: `QUESTIONS_PER_MINUTE` (10, per user, counted in memory before the body is read, by user id alone so logging out and in does not reset it), `MAX_QUESTIONS_PER_DAY` (30 per user over the last 24 hours, counted in the database in `question_usage`: a question counts when its embedding was done or when the client hung up after it was sent; a failure of the model server does not count), `MAX_QUESTION_SECONDS` (60, at most 90, the time one question has in all, waiting for the model's turn included) and `MAX_WAITING_QUESTIONS` (20, questions waiting for the model's turn, all users together). A user has one question at a time (a constant). The line for the model is shared with the indexing batches, one request at a time. Rotating `SECRET_KEY` changes the hash stored with each run's question, so questions from before and after are no longer paired by hash. The harness reads `RAG_LAB_EVAL_API_URL`, `RAG_LAB_EVAL_EMAIL` and `RAG_LAB_EVAL_PASSWORD`; the API does not.
+Questions (searches and answers together) have four optional variables, each with a range: `QUESTIONS_PER_MINUTE` (10, per user, counted in memory before the body is read, by user id alone so logging out and in does not reset it), `MAX_QUESTIONS_PER_DAY` (30 per user over the last 24 hours, counted in the database in `question_usage`: a question counts when its embedding was done or when the client hung up after it was sent; a failure of the embedding does not count, and a failure of an answer's chat after the embedding does), `MAX_QUESTION_SECONDS` (60, at most 90, the time one question has in all, waiting for the model's turn included) and `MAX_WAITING_QUESTIONS` (20, questions waiting for the model's turn, all users together). A user has one question at a time (a constant). The line for the model is shared with the indexing batches, one request at a time. Rotating `SECRET_KEY` changes the hash stored with each run's question, so questions from before and after are no longer paired by hash. The harness reads `RAG_LAB_EVAL_API_URL`, `RAG_LAB_EVAL_EMAIL` and `RAG_LAB_EVAL_PASSWORD`; the API does not.
 
 ## Project structure
 
@@ -255,7 +260,7 @@ Questions (layer 5) have four optional variables, each with a range: `QUESTIONS_
 ├── scripts/               # SQL the owner runs by hand: create-api-role.sql
 ├── src/
 │   ├── app.ts             # builds the Express app
-│   ├── server.ts          # checks the config, the role and the schema, starts the indexing worker, listens, shuts down gracefully
+│   ├── server.ts          # checks the config, the role and the schema, warms up the models, starts the indexing worker, listens, shuts down gracefully
 │   ├── shutdown.ts        # closeServerGracefully and closePoolGracefully
 │   ├── migrate.ts         # the migration runner (as the owner)
 │   ├── createAdmin.ts     # npm run create-admin: the first admin

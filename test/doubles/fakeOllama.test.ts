@@ -1,6 +1,6 @@
 import { after, describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { PAD_MARKER, bodyThenSilence, chunkedCut, cutResponse, declaredLengthThenHold, dropConnection, embeddings, embeddingsFor, endlessBody, fakeTokenCount, fakeVectorFor, gzipBody, holdRequest, httpError, jsonBody, malformedBody, modelList, neverAnswer, padVector, redirectTo, sizedBody, startFakeOllama, trickleBody, waitForRequests } from "./fakeOllama.js";
+import { CHAT_CONTENT, PAD_MARKER, bodyThenSilence, chat, chunkedCut,cutResponse, declaredLengthThenHold, dropConnection, embeddings, embeddingsFor, endlessBody, fakeTokenCount, fakeVectorFor, gzipBody, holdRequest, httpError, jsonBody, malformedBody, modelList, neverAnswer, padVector, redirectTo, sizedBody, startFakeOllama, trickleBody, waitForRequests } from "./fakeOllama.js";
 
 // The double itself: every other test that uses it trusts these behaviors.
 const fake = await startFakeOllama();
@@ -430,5 +430,119 @@ describe("fake Ollama: the answers with a body of their own", () => {
         const response = await embed({ model: "m:1", input: ["first"] });
 
         assert.equal("pad" in ((await response.json()) as object), false);
+    });
+});
+
+describe("fake Ollama: the chat endpoint", () => {
+    const post = (body: unknown): Promise<Response> =>
+        fetch(`${fake.url}/api/chat`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), signal: AbortSignal.timeout(4000) });
+
+    const messages = [{ role: "system", content: "Be short." }, { role: "user", content: "Where is the lighthouse?" }];
+    const request = { model: "m:1", messages, stream: false };
+
+    const answerOf = async (body: unknown = request): Promise<Record<string, unknown>> => (await (await post(body)).json()) as Record<string, unknown>;
+
+    it("chat() answers Ollama's shape: an assistant message, done, done_reason stop, the counts and the durations", { timeout: 5000 }, async () => {
+        fake.respond("/api/chat", chat());
+
+        const response = await post(request);
+        const answer = (await response.json()) as Record<string, unknown>;
+
+        assert.equal(response.status, 200);
+        assert.deepEqual(answer, {
+            model: "m:1",
+            created_at: "2026-01-01T00:00:00.000000Z",
+            message: { role: "assistant", content: CHAT_CONTENT },
+            done: true,
+            done_reason: "stop",
+            total_duration: 1_500_000_000,
+            load_duration: 5_000_000,
+            prompt_eval_count: fakeTokenCount("Be short.") + fakeTokenCount("Where is the lighthouse?"),
+            prompt_eval_duration: 200_000_000,
+            eval_count: fakeTokenCount(CHAT_CONTENT),
+            eval_duration: 900_000_000
+        });
+        assert.equal(CHAT_CONTENT, "The answer [F1].");
+        assert.deepEqual(fake.requests.at(-1), { method: "POST", path: "/api/chat", body: request });
+    });
+
+    it("chat() takes the content as a text or as a function of the request, and eval_count follows it", { timeout: 5000 }, async () => {
+        fake.respond("/api/chat", chat({ content: "a much longer invented answer" }));
+        const fixed = await answerOf();
+
+        assert.deepEqual(fixed.message, { role: "assistant", content: "a much longer invented answer" });
+        assert.equal(fixed.eval_count, fakeTokenCount("a much longer invented answer"));
+
+        fake.respond("/api/chat", chat({ content: (body) => `you asked: ${body.messages[1].content}` }));
+
+        assert.deepEqual((await answerOf()).message, { role: "assistant", content: "you asked: Where is the lighthouse?" });
+    });
+
+    it("chat() can report chosen counts, done, done_reason, durations and a thinking field", { timeout: 5000 }, async () => {
+        fake.respond("/api/chat", chat({ promptTokens: 0, evalTokens: 2 ** 31, done: false, doneReason: "length", thinking: "hmm", durationsNs: { load_duration: 7 } }));
+
+        const answer = await answerOf();
+
+        assert.equal(answer.prompt_eval_count, 0, "0 is a count, not 'no option'");
+        assert.equal(answer.eval_count, 2 ** 31);
+        assert.equal(answer.done, false);
+        assert.equal(answer.done_reason, "length");
+        assert.equal(answer.load_duration, 7);
+        assert.equal(answer.eval_duration, 900_000_000, "the other durations are the usual ones");
+        assert.deepEqual(answer.message, { role: "assistant", content: CHAT_CONTENT, thinking: "hmm" });
+    });
+
+    it("chat() leaves out the fields named in omit", { timeout: 5000 }, async () => {
+        fake.respond("/api/chat", chat({ omit: ["eval_count", "message"] }));
+
+        const answer = await answerOf();
+
+        assert.equal("eval_count" in answer, false);
+        assert.equal("message" in answer, false);
+        assert.equal("prompt_eval_count" in answer, true);
+    });
+
+    it("chat() runs beforeAnswer with the request before it answers", { timeout: 5000 }, async () => {
+        let seen: unknown;
+        fake.respond("/api/chat", chat({ beforeAnswer: (body) => { seen = body; } }));
+
+        await answerOf();
+
+        assert.deepEqual(seen, request);
+    });
+
+    it("chat() with padToBytes answers a well-shaped body of exactly that many bytes, with its Content-Length or chunked", { timeout: 8000 }, async () => {
+        for (const chunked of [false, true]) {
+            fake.respond("/api/chat", chat({ padToBytes: 1_000_000, chunked }));
+
+            const response = await post(request);
+            const raw = await response.text();
+            const answer = JSON.parse(raw) as { message: { content: string }; pad: string };
+
+            assert.equal(Buffer.byteLength(raw), 1_000_000);
+            assert.equal(response.headers.get("content-length"), chunked ? null : "1000000");
+            assert.ok(answer.pad.startsWith(PAD_MARKER));
+            assert.equal(answer.message.content, CHAT_CONTENT);
+        }
+    });
+
+    it("chat() answers an empty list of messages like Ollama's load: empty content, done_reason load, no counts or durations", { timeout: 5000 }, async () => {
+        fake.respond("/api/chat", chat({ content: "never sent", promptTokens: 5 }));
+
+        const answer = await answerOf({ model: "m:1", messages: [] });
+
+        assert.deepEqual(answer, {
+            model: "m:1",
+            created_at: "2026-01-01T00:00:00.000000Z",
+            message: { role: "assistant", content: "" },
+            done: true,
+            done_reason: "load"
+        });
+    });
+
+    it("chat() answers 400 when the body has no list of messages", { timeout: 5000 }, async () => {
+        fake.respond("/api/chat", chat());
+
+        assert.equal((await post({ model: "m:1" })).status, 400);
     });
 });

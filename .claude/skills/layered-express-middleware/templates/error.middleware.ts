@@ -13,6 +13,18 @@ const getClientErrorStatus = (err: unknown): number | null =>
 
 const isExposed = (err: unknown): boolean => err instanceof Error && "expose" in err && err.expose === true;
 
+// body-parser marks its message for a body that is not JSON as safe, and that message quotes the body: the question of a
+// user, or a text of a document. It gets a fixed one instead.
+const isUnparsableBody = (err: unknown): boolean => err instanceof Error && "type" in err && err.type === "entity.parse.failed";
+
+const getClientErrorMessage = (err: unknown): string => {
+    if (isUnparsableBody(err)) {
+        return "The request body is not valid JSON";
+    }
+
+    return isExposed(err) && err instanceof Error ? err.message : "Invalid request";
+};
+
 export const errorMiddleware = (err: unknown, req: Request, res: Response, next: NextFunction) => {
     // Part of the response is already out (for example a stream): another status or body cannot be sent.
     // Express default handler closes the connection instead.
@@ -31,7 +43,7 @@ export const errorMiddleware = (err: unknown, req: Request, res: Response, next:
     const clientErrorStatus = getClientErrorStatus(err);
 
     if (clientErrorStatus !== null) {
-        return res.status(clientErrorStatus).json({ message: isExposed(err) && err instanceof Error ? err.message : "Invalid request" });
+        return res.status(clientErrorStatus).json({ message: getClientErrorMessage(err) });
     }
 
     // only the name, the code and the message: never the whole object

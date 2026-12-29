@@ -1,9 +1,9 @@
 import { createHash } from "node:crypto";
-import { RETRIEVAL_SETTING_KEYS } from "../config/configuration.config.js";
-import type { ConfigurationSettings, ConfigurationSnapshot } from "../types/configuration.type.js";
-import type { RetrievalSettings, RetrievalSnapshot } from "../types/runs.type.js";
-
-type RetrievalSettingKey = (typeof RETRIEVAL_SETTING_KEYS)[number];
+import { ANSWER_FIXED } from "../config/answers.config.js";
+import { RETRIEVAL_SETTING_KEYS, SETTING_KEYS } from "../config/configuration.config.js";
+import type { AnswerSnapshot } from "../types/answers.type.js";
+import type { ConfigurationSettings, ConfigurationSnapshot, SettingKey } from "../types/configuration.type.js";
+import type { RetrievalSnapshot } from "../types/runs.type.js";
 
 const isPlainObject = (value: object): value is Record<string, unknown> => {
     const prototype = Object.getPrototypeOf(value);
@@ -61,24 +61,32 @@ export const hashSnapshotText = (text: string): string => createHash("sha256").u
 export const freezeSnapshot = (snapshot: ConfigurationSnapshot): Readonly<ConfigurationSnapshot> =>
     Object.freeze({ version: snapshot.version, settings: Object.freeze({ ...snapshot.settings }) });
 
-// the value of one retrieval setting, copied from the full settings into the retrieval ones (generic, so each key keeps its own type)
-const copySetting = <K extends RetrievalSettingKey>(target: Partial<RetrievalSettings>, source: Readonly<ConfigurationSettings>, key: K): void => {
+// the value of one setting, copied from the full settings (generic, so each key keeps its own type)
+const copySetting = <K extends SettingKey>(target: Partial<ConfigurationSettings>, source: Readonly<ConfigurationSettings>, key: K): void => {
     target[key] = source[key];
 };
 
-// What a search runs with and stores: { kind: "retrieval", version, settings } with the six retrieval settings and not the five
-// answer ones, frozen. The keys are copied one by one as own properties of the full settings, never spread or read through the
-// prototype, so nothing but those six can get in. Two searches that differ only in an answer setting give the same text and
-// the same hash.
-export const toRetrievalSnapshot = (snapshot: Readonly<ConfigurationSnapshot>): Readonly<RetrievalSnapshot> => {
-    const settings: Partial<RetrievalSettings> = {};
+// The named settings and no others, frozen. The keys are copied one by one as own properties of the full settings, never
+// spread or read through the prototype, so nothing but those can get in.
+const copySettings = <K extends SettingKey>(keys: readonly K[], source: Readonly<ConfigurationSettings>): Readonly<Pick<ConfigurationSettings, K>> => {
+    const settings: Partial<ConfigurationSettings> = {};
 
-    for (const key of RETRIEVAL_SETTING_KEYS) {
-        if (Object.hasOwn(snapshot.settings, key)) {
-            copySetting(settings, snapshot.settings, key);
+    for (const key of keys) {
+        if (Object.hasOwn(source, key)) {
+            copySetting(settings, source, key);
         }
     }
 
-    // the resolver gave all six settings, checked against the caps, so the copy is complete
-    return Object.freeze({ kind: "retrieval", version: snapshot.version, settings: Object.freeze(settings as RetrievalSettings) });
+    // the resolver gave all the settings, checked against the caps, so the copy is complete
+    return Object.freeze(settings as Pick<ConfigurationSettings, K>);
 };
+
+// What a search runs with and stores: { kind: "retrieval", version, settings } with the six retrieval settings and not the five
+// answer ones, frozen. Two searches that differ only in an answer setting give the same text and the same hash.
+export const toRetrievalSnapshot = (snapshot: Readonly<ConfigurationSnapshot>): Readonly<RetrievalSnapshot> =>
+    Object.freeze({ kind: "retrieval", version: snapshot.version, settings: copySettings(RETRIEVAL_SETTING_KEYS, snapshot.settings) });
+
+// What an answer runs with and stores: { kind: "answer", version, settings, fixed } with all the settings and the values of
+// the request that are not settings, frozen.
+export const toAnswerSnapshot = (snapshot: Readonly<ConfigurationSnapshot>): Readonly<AnswerSnapshot> =>
+    Object.freeze({ kind: "answer", version: snapshot.version, settings: copySettings(SETTING_KEYS, snapshot.settings), fixed: ANSWER_FIXED });

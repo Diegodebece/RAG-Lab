@@ -73,7 +73,7 @@ describe("prices.json", () => {
         assert.ok(prices.source.length > 0);
         assert.match(prices.pricesAsOf, /^\d{4}-\d{2}-\d{2}$/);
         assert.match(prices.checkedOn, /^\d{4}-\d{2}-\d{2}$/);
-        for (const model of ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"]) {
+        for (const model of ["claude-opus-5-6", "claude-opus-5-5", "claude-sonnet-5-6", "claude-sonnet-5-5", "claude-haiku-5-5"]) {
             const rates = prices.models[model].standard;
             for (const key of ["input", "output", "cacheWrite5m", "cacheWrite1h", "cacheRead"]) {
                 assert.ok(typeof rates[key] === "number" && rates[key] > 0, `${model} ${key}`);

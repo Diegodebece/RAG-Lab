@@ -8,6 +8,7 @@ import { setDatabaseReadyService } from "./v1/services/databaseReadiness.service
 import { getDatabaseRoleProblemsService } from "./v1/services/databaseRole.service.js";
 import { subscribeToEvents } from "./v1/services/events.service.js";
 import { recoverIndexBuildsService, startIndexingWorkerService, stopIndexingWorkerService } from "./v1/services/indexingQueue.service.js";
+import { stopModelWarmupService, warmUpModelsService } from "./v1/services/modelWarmup.service.js";
 import { getMigrationStateService } from "./v1/services/schema.service.js";
 import { isDatabaseUnreachableError } from "./v1/utils/databaseError.util.js";
 import { describeError } from "./v1/utils/describeError.util.js";
@@ -130,6 +131,17 @@ const startIndexing = async (): Promise<void> => {
     }
 };
 
+// What uses the model server without a request, once the database has passed the check. The warm-up of the models runs in the
+// background, so it never delays listen; it takes the model's turn like every other request to the server.
+const startModelWork = async (): Promise<void> => {
+    if (stopping) {
+        return;
+    }
+
+    void warmUpModelsService();
+    await startIndexing();
+};
+
 // What happens to indexes goes to the log by index id and message: never the text of a document or a chunk.
 subscribeToEvents((event) => {
     if (event.type === "progress") {
@@ -150,7 +162,7 @@ const retryDatabaseCheck = (): void => {
         if (await checkDatabase()) {
             setDatabaseReadyService(true);
             console.log("The database answers and passed the check: the API serves requests");
-            await startIndexing();
+            await startModelWork();
             return;
         }
 
@@ -168,7 +180,7 @@ if (!(await checkDatabase())) {
     console.warn("Warning: the database cannot be reached; the API starts and GET /v1/health reports it as down. The role and the migrations are checked again until the database answers; until then the other routes answer 503");
     retryDatabaseCheck();
 } else {
-    await startIndexing();
+    await startModelWork();
 }
 
 // Express 5 calls the callback with the error when listening fails (the port is in use, for example), so
@@ -182,11 +194,11 @@ const server = app.listen(PORT, HOST, (error?: Error) => {
     console.log(`Server running on http://${HOST}:${PORT}`);
 });
 
-// On docker stop (SIGTERM) or Ctrl+C (SIGINT): stop the background check and the indexing worker (the request it has in
-// flight is aborted and its index goes back to the queue, to be continued at the next start), let the requests in progress
-// finish, then close the database. There are no streams yet. Stopping the worker is part of the same budget of
-// SHUTDOWN_TIMEOUT_MS as waiting for the requests: it gets what is left of it, so a worker stuck on a frozen database
-// cannot take the time of the pool's close.
+// On docker stop (SIGTERM) or Ctrl+C (SIGINT): stop the background check, the warm-up of the models and the indexing worker
+// (the request either has in flight is aborted, and the index being built goes back to the queue, to be continued at the next
+// start), let the requests in progress finish, then close the database. There are no streams yet. Stopping them is part of the
+// same budget of SHUTDOWN_TIMEOUT_MS as waiting for the requests: the requests get what is left of it, so a worker stuck on a
+// frozen database cannot take the time of the pool's close.
 const shutDown = async (signal: string): Promise<void> => {
     console.log(`${signal} received: finishing the requests in progress`);
     stopping = true;
@@ -198,7 +210,8 @@ const shutDown = async (signal: string): Promise<void> => {
 
         try {
             await Promise.race([
-                stopIndexingWorkerService(),
+                // together: each may be holding, or waiting for, the model's turn
+                Promise.all([stopIndexingWorkerService(), stopModelWarmupService()]),
                 new Promise<void>((resolve) => {
                     workerTimer = setTimeout(resolve, SHUTDOWN_TIMEOUT_MS);
                 })

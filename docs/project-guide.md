@@ -6,7 +6,7 @@ How RAG Lab is built and why. [design.md](design.md) is the source of truth for 
 
 RAG Lab is a RAG API built by a team of Claude Code agents: two local models and a router answer questions about uploaded documents, every question is measured (accuracy, latency, tokens), and each signed-in user changes the configuration in a playground to see how precision and token use respond. It reuses the architecture and the evaluated settings of RAG Web (the deployed RAG API) and the evaluation harness of RAG1 (the original command-line app); see design section 1.
 
-The work goes in layers, in the order of [design section 13](design.md#13-build-order). Layer 1, Foundations, is built: the app, the health check, the migrations, the middlewares and the test setup. Layer 2, Accounts and authentication, is built on top of it (section 6): accounts created by an admin, login and logout, tokens that can be revoked, the low-privilege database role of the API and the limits of the account routes. Layer 3, Configuration as data, is built on top of that (section 7): the settings users may change and their caps, the default profile in the database, each user's profiles, and a resolver that gives one complete configuration with a hash. Layer 4, Documents and indexes, is built on top of that (section 11): users upload a document as text, and a background queue cuts it in chunks, embeds them with `qwen3-embedding:0.6b` and stores the vectors, one index per chunk size. Layer 5, the retrieval endpoint, is built on top of that (section 12): a user searches one of their documents for a question and gets the matching fragments, each search is stored as a run, and a harness measures retrieval through the API. There are no answers yet (layer 6).
+The work goes in layers, in the order of [design section 13](design.md#13-build-order). Layer 1, Foundations, is built: the app, the health check, the migrations, the middlewares and the test setup. Layer 2, Accounts and authentication, is built on top of it (section 6): accounts created by an admin, login and logout, tokens that can be revoked, the low-privilege database role of the API and the limits of the account routes. Layer 3, Configuration as data, is built on top of that (section 7): the settings users may change and their caps, the default profile in the database, each user's profiles, and a resolver that gives one complete configuration with a hash. Layer 4, Documents and indexes, is built on top of that (section 11): users upload a document as text, and a background queue cuts it in chunks, embeds them with `qwen3-embedding:0.6b` and stores the vectors, one index per chunk size. Layer 5, the retrieval endpoint, is built on top of that (section 12): a user searches one of their documents for a question and gets the matching fragments, each search is stored as a run, and a harness measures retrieval through the API. Layer 6, Questions, is built on top of that (section 14): a user asks a question about one of their documents, `qwen3.5:4b` answers it from the retrieved fragments with citations, and each answer is stored as a run, with the defences against prompt injection from document text.
 
 > [!NOTE]
 > **Decision (a public demo, layer 14):** a layer after hosting (layer 13) lets anyone ask questions about a few curated documents, in English and in Spanish, without creating an account (2026-12-11, the owner's decision). Nothing is built yet. Design section 13 lists what its planner settles with the owner: fixed documents indexed in advance, per-address caps and a global daily budget, a bot challenge, texts in the public domain in Uruguay and in the United States or published with permission, and what is stored of anonymous questions.
@@ -61,7 +61,7 @@ Invisible characters are checked by a test, `test/repository/invisibleCharacters
 
 ### Migrations and the wrong-database guard
 
-`migrations/` holds numbered SQL files: `001_init.sql` creates the pgvector extension, `002_api_role.sql` gives the API's role its rights and `003_users.sql` creates the `users` table (see "Database roles" below and section 6); `004_default_profile.sql` creates and fills the default profile and `005_profiles.sql` creates the `profiles` table (section 7); `006_documents.sql`, `007_document_indexes.sql` (which also creates `chunks`) and `008_index_build_usage.sql` create the tables of layer 4 (section 11); `009_runs.sql` creates `runs` and `question_usage` (section 12). `npm run migrate` (`src/migrate.ts`) applies the pending ones, each together with its `schema_migrations` record in one transaction, under a PostgreSQL advisory lock so two processes cannot migrate at once. It connects as the owner with `MIGRATION_DATABASE_URL`, with its own pool (made by `createPool` in `pool.config.ts`), without the API's query timeout, because a migration can take longer than any query the API runs and waiting for the lock lasts as long as another process takes to migrate. It never imports `db.config.ts`, so it does not need `DATABASE_URL`, and neither URL is a fallback for the other.
+`migrations/` holds numbered SQL files: `001_init.sql` creates the pgvector extension, `002_api_role.sql` gives the API's role its rights and `003_users.sql` creates the `users` table (see "Database roles" below and section 6); `004_default_profile.sql` creates and fills the default profile and `005_profiles.sql` creates the `profiles` table (section 7); `006_documents.sql`, `007_document_indexes.sql` (which also creates `chunks`) and `008_index_build_usage.sql` create the tables of layer 4 (section 11); `009_runs.sql` creates `runs` and `question_usage` (section 12); `010_answer_runs.sql` widens `runs` to answers (section 14). `npm run migrate` (`src/migrate.ts`) applies the pending ones, each together with its `schema_migrations` record in one transaction, under a PostgreSQL advisory lock so two processes cannot migrate at once. It connects as the owner with `MIGRATION_DATABASE_URL`, with its own pool (made by `createPool` in `pool.config.ts`), without the API's query timeout, because a migration can take longer than any query the API runs and waiting for the lock lasts as long as another process takes to migrate. It never imports `db.config.ts`, so it does not need `DATABASE_URL`, and neither URL is a fallback for the other.
 
 `getMigrationStateService(targetPool)` (`schema.service.ts`) compares the files with the `schema_migrations` table and returns four lists: `applied`, `pending` (only in the files), `unknown` (recorded in the database but missing from the files) and `foreignTables` (tables of the public schema when there is no `schema_migrations` table at all). The pool is always passed: the server gives the API's, the migration script its own. Two of those mean the URL points at the wrong database:
 
@@ -114,7 +114,7 @@ Operational note for layer 13: `ALTER DEFAULT PRIVILEGES` in migration 002 appli
 
 ### Shutdown
 
-On SIGTERM (`docker stop`) or SIGINT the server stops the background database check and the indexing worker (the request it has in flight to Ollama is aborted, and its index goes back to the queue with the vectors already stored, to be continued at the next start), stops accepting connections, closes idle ones, lets the requests in progress finish, and then closes the pool, waiting up to 2 s before it destroys the connections still lent out. The worker's stop and the requests in progress share one budget of 6 s: the stop gets what it needs up to that, and the requests get what is left, so a worker stuck on a frozen database cannot take the time of the pool's close. `closePoolGracefully` never rejects, so the process always exits.
+On SIGTERM (`docker stop`) or SIGINT the server stops the background database check, the warm-up of the models (section 14) and the indexing worker (the request it has in flight to Ollama is aborted, and its index goes back to the queue with the vectors already stored, to be continued at the next start), stops accepting connections, closes idle ones, lets the requests in progress finish, and then closes the pool, waiting up to 2 s before it destroys the connections still lent out. The stop of the worker and of the warm-up and the requests in progress share one budget of 6 s: the stop gets what it needs up to that, and the requests get what is left, so a worker stuck on a frozen database cannot take the time of the pool's close. `closePoolGracefully` never rejects, so the process always exits.
 
 The indexing worker starts only after the startup check has passed (section 11, "The worker"), whether the check passed at once or from the background retry; it needs the database like every route does.
 
@@ -168,10 +168,13 @@ The order in `v1.routes.ts` is: health (public, no database needed) → readines
 | `ModelUnavailableError` | the connection fails, or the answer's body is cut in the middle | 503 |
 | `ModelTimeoutError` (an `AppError`) | the server did not answer within the timeout | 504 "The model server did not answer in time" |
 | `RequestCancelledError` (an `AppError`) | the caller's signal aborted (also one aborted before the call, which sends nothing) | 503 "The request was cancelled"; nobody receives it |
+| `ModelContextOverflowError` (an `AppError`) | a chat answered 400 and its body says the context size is not enough (the one error body of a POST that is read) | 400 "The prompt does not fit the model's context. Lower topK, neighborWindow, chunkSize or maxTokens" |
 | `MalformedModelAnswerError` (a plain `Error`) | a body that arrived whole and is not JSON, the wrong number of vectors, a vector of the wrong size, a number beyond the float4 range or all zeros, or a token count that is missing, not a whole number, negative or over 2147483647 (what an integer column holds), or a body larger than `MAX_OLLAMA_ANSWER_BYTES`, or a `Content-Length` that says so | 500 |
-| a plain `Error` | a non-OK answer, an answer of an unexpected shape, a redirect. The text of an error answer is added to the message only for a GET, at most 200 characters of the first 800 bytes (a POST's answer may quote the document, so its body is cancelled unread) | 500 |
+| a plain `Error` | a non-OK answer, an answer of an unexpected shape, a redirect. The text of an error answer is added to the message only for a GET, at most 200 characters of the first 800 bytes (a POST's answer may quote the document, so its body is cancelled unread, except the bounded read of a chat's 400 above) | 500 |
 
-Layer 1 used it for one call, the list of installed models (`listInstalledModelsService`, `GET /api/tags`); layer 4 adds the embed call (`embedTextsService`, `POST /api/embed`) with `truncate: false`, so a text longer than the model's window is an error answer and never a silently shortened vector. It returns one vector of 1024 numbers per text, in order, and the number of tokens Ollama counted (`prompt_eval_count`), which the caller stores. The timeout of an embed batch is `OLLAMA_TIMEOUT_MS` (120000 by default, 1000 to 600000); the check of the installed models after a failed batch has its own 2 s timeout. Token counts of answers arrive in layer 6. `modelTurn.service.ts` makes every request to Ollama wait for its turn, one at a time for the whole API, first come first served (section 11).
+Layer 1 used it for one call, the list of installed models (`listInstalledModelsService`, `GET /api/tags`); layer 4 adds the embed call (`embedTextsService`, `POST /api/embed`) with `truncate: false`, so a text longer than the model's window is an error answer and never a silently shortened vector. It returns one vector of 1024 numbers per text, in order, and the number of tokens Ollama counted (`prompt_eval_count`), which the caller stores. The timeout of an embed batch is `OLLAMA_TIMEOUT_MS` (120000 by default, 1000 to 600000); the check of the installed models after a failed batch has its own 2 s timeout.
+
+Layer 6 adds two calls. `chatService` (`POST /api/chat`) sends `model`, `messages`, `stream: false`, `think: false`, `options` with the temperature, `seed` 42, `num_ctx` 8192 and `num_predict` (the `maxTokens` setting), `truncate: false`, `shift: false` and, in structured mode only, `format: "json"`; no tools. It returns the trimmed content, `prompt_eval_count`, `eval_count`, why the model stopped (`stop` or `length`) and the load, prompt and generation times in milliseconds with two decimals; `message.thinking` is never read. No message or content, `done` not true, another `done_reason`, a count or a duration that is missing or out of range, or content that is empty after trimming, is a `MalformedModelAnswerError`. `loadChatModelService` loads a model with an empty list of messages, for the warm-up (section 14). `modelTurn.service.ts` makes every request to Ollama wait for its turn, one at a time for the whole API, first come first served (section 11).
 
 The body of every answer is read as a stream and cut at `MAX_OLLAMA_ANSWER_BYTES` (`config/ollama.config.ts`), 479,296 bytes (about 468 KiB). The number is derived from the largest real answer, not chosen: Ollama writes the vectors as `[][]float32` with Go's `encoding/json`, whose longest number is 22 bytes (a minus sign and 21 digits, for 1e20 up to 1e21; the exponent form is at most 15, and real unit vectors take 12 to 17). Add one comma per number, and 3 bytes per vector (brackets and comma): one vector of 1024 numbers is 23,553 bytes, and the batch of `EMBEDDING_BATCH_SIZE` (10) is 235,541 with the two outer brackets. The fields around it (`model`, `total_duration`, `load_duration`, `prompt_eval_count`) measure about 160 bytes, and 4,096 are left for them. The sum is doubled, as a margin for a proxy that indents the JSON, for float64 output and for new fields. The largest answer seen today is about 235,701 bytes, and the list of models of `GET /api/tags` fits about 800 models. A `Content-Length` over the cap is refused before anything is read; a body without one (chunked) is cut while it streams. Over the cap is a `MalformedModelAnswerError` with the message "Ollama answered with a body larger than 479296 bytes": it never repeats any of the body, and it is re-thrown before the mappings of abort, timeout and connection, so indexing fails the build at once ("Indexing failed") with no probe and no attempt counted. A client sees the generic 500. The reader is `readLimitedText` (`utils/readLimitedText.util.ts`), described in the decisions below.
 
@@ -188,7 +191,7 @@ The body of every answer is read as a stream and cut at `MAX_OLLAMA_ANSWER_BYTES
 > **Decision (Ollama answer cap, D4: the header is an early refusal):** a `Content-Length` of plain digits that is over the cap is refused before the body is read; a body without one is cut while it streams (2026-12-18, the owner's decision). With a `Content-Encoding` the header is the compressed size, while the stream is counted on the decompressed bytes, so a gzip bomb is cut by the stream. The header check saves reading; the count of the stream is the guard.
 
 > [!NOTE]
-> **Decision (Ollama answer cap, D5: error bodies):** a non-OK answer to a GET reads at most 800 bytes and keeps 200 characters in the message; a non-OK answer to a POST cancels its body unread (2026-12-18, the owner's decision). A function that shows only a part of a body reads only that part.
+> **Decision (Ollama answer cap, D5: error bodies):** a non-OK answer to a GET reads at most 800 bytes and keeps 200 characters in the message; a non-OK answer to a POST cancels its body unread (2026-12-18, the owner's decision), with one bounded exception added on 2026-12-29 (the owner's decision, section 14, "F1"): the 400 of a chat is read, at most 800 bytes and about 1 s, only to recognise "context size". A function that shows only a part of a body reads only that part.
 
 > [!NOTE]
 > **Decision (Ollama answer cap, D6: decode once, not fatally):** the bytes are collected and decoded once with a non-fatal UTF-8 decoder (2026-12-18, the owner's decision). The BOM is dropped and an invalid byte becomes U+FFFD, as `response.json()` did, so the behaviour of an answer that was accepted before does not change.
@@ -210,7 +213,7 @@ An unexpected error is logged as `describeError(error)` (`utils/describeError.ut
 - **The test database.** `test/setup.ts` runs before every file. It copies `RAG_LAB_TEST_API_DATABASE_URL` (the role `rag_lab_api`) into `DATABASE_URL` and `RAG_LAB_TEST_DATABASE_URL` (the owner `rag_lab`) into `MIGRATION_DATABASE_URL`, and deletes the target when its source is missing (the app then fails with "DATABASE_URL is not set" instead of touching the development database). `test/db/testDatabase.ts` adds a second line of defense: it refuses to empty a database whose name does not end in `_test`.
 - **The owner-pool rule.** The app runs as the API role in the tests, as in production. Everything that changes or inspects the schema goes through an owner pool (`ownerPool` in `testDatabase.ts`): resetting the database, running the migration script, reading `pg_tables` or `to_regclass`. An inspection through the API pool can pass while checking nothing, because the role cannot see a table it has no rights on.
 - **Fixed operational settings.** `test/operationalSettings.ts` sets `HOST`, `PORT`, `TRUSTED_PROXIES`, `CORS_ORIGINS`, the limits (the five of layer 2 included), the token lifetime and `OLLAMA_BASE_URL` to the app's defaults before any module loads, and the child processes the tests start get the same values (`test/childEnvironment.ts`). They are set to values, not deleted, because the app loads `.env` itself and would fill a deleted variable in again.
-- **Test doubles** live in `test/doubles/`. `fakeOllama.ts` is a real HTTP server on a free port; `OLLAMA_BASE_URL` points at a closed port (`http://127.0.0.1:1`) in every test, so a test that forgets to start it gets "connection refused" and never reaches the real models. `pausableProxy.ts` is a TCP proxy that can go silent (connections stay open, no byte travels), which simulates a frozen database. For the byte cap on Ollama's answers (2026-12-18) the fake Ollama has handlers that send a body of a chosen size (`sizedBody`), declare a length and then hold (`declaredLengthThenHold`), gzip (`gzipBody`), never end (`endlessBody`), trickle (`trickleBody`), send a body and then go silent (`bodyThenSilence`) or cut a chunked answer (`chunkedCut`); `embeddings({ padToBytes, chunked })` pads a real answer to a size with `PAD_MARKER`, so a test can check that the marker never reaches an error message. `cutResponse` declares 300,000 bytes, under the cap.
+- **Test doubles** live in `test/doubles/`. `fakeOllama.ts` is a real HTTP server on a free port; `OLLAMA_BASE_URL` points at a closed port (`http://127.0.0.1:1`) in every test, so a test that forgets to start it gets "connection refused" and never reaches the real models. `pausableProxy.ts` is a TCP proxy that can go silent (connections stay open, no byte travels), which simulates a frozen database. For the byte cap on Ollama's answers (2026-12-18) the fake Ollama has handlers that send a body of a chosen size (`sizedBody`), declare a length and then hold (`declaredLengthThenHold`), gzip (`gzipBody`), never end (`endlessBody`), trickle (`trickleBody`), send a body and then go silent (`bodyThenSilence`) or cut a chunked answer (`chunkedCut`); `embeddings({ padToBytes, chunked })` pads a real answer to a size with `PAD_MARKER`, so a test can check that the marker never reaches an error message. `cutResponse` declares 300,000 bytes, under the cap. Layer 6 adds `chat()`, which answers `POST /api/chat` with a chosen content, counts, `done_reason` and durations, can leave fields out or pad the body, and answers an empty list of messages like a model load.
 - **Repository checks** live in `test/repository/` (the invisible-character test).
 - **The `SECRET_KEY` placeholder** is repeated in `test/config/placeholder.ts` and must equal the value in `.env.example`; the app refuses that exact value by name, because it is longer than 32 characters and the length rule would not catch it.
 
@@ -449,7 +452,7 @@ The 409 answers of a profile are: "A profile with that name already exists", "Yo
 > **Decision:** layer 3 has no snapshot table (2026-11-27, the owner's decision). Layer 5's runs table stores `configuration jsonb`, `configuration_hash text` (indexed) and `profile_id` (nullable, `ON DELETE SET NULL`), so a deleted profile leaves its runs. A note for layer 5: the API role could be insert-only on the runs table.
 
 > [!NOTE]
-> **Decision:** the hash is the SHA-256, in hexadecimal, of the canonical JSON of `{ version, settings }` (2026-11-27, the owner's decision): keys sorted at every level, no spaces, UTF-8. `profileId` and the timestamps are outside it, so identical settings from two profiles or two users are one configuration. The hash is an identifier, not a security control. Layer 6 adds a `fixed` section (`num_ctx`, `seed`, `think`, the prompt id) with a version bump, and layers 5 and 13 add the model digests.
+> **Decision:** the hash is the SHA-256, in hexadecimal, of the canonical JSON of `{ version, settings }` (2026-11-27, the owner's decision): keys sorted at every level, no spaces, UTF-8. `profileId` and the timestamps are outside it, so identical settings from two profiles or two users are one configuration. The hash is an identifier, not a security control. Layer 6 adds a `fixed` section (`numCtx`, `seed`, `think`, `promptId`) to the snapshot of an answer with no version bump (changed on 2026-12-26, section 14, D1), and layer 13 adds the model digests.
 
 > [!NOTE]
 > **Decision:** the playground caps of design section 12 are partly decided (2026-11-27, the owner's decision). The value caps are in code. Interim request caps arrive with the first layer that calls a model (5 for question embeddings, 6 for answers), taking RAG Web's values: 10 questions per minute, 30 per day, 1 at a time per user, 60 s per question and 20 waiting. Layer 10 adds per-user token budgets per day. Still open, needing the owner or measurements: the token budgets (after layer 9), a cap on indexes per document or indexing jobs per user (layer 4; answered in layer 4, section 11), and an exemption or higher caps for the harness account (layer 10).
@@ -465,7 +468,7 @@ The 409 answers of a profile are: "A profile with that name already exists", "Yo
 
 ## 8. Contract for the frontend
 
-The contract is OpenAPI 3.1 in [api/openapi.yaml](api/openapi.yaml) (version 0.5.0), explained in [api/README.md](api/README.md). It holds `GET /v1/health`, the six account endpoints of section 6, the seven configuration and profile endpoints of section 7 (`resolve` with `documentId` and `index`, and the `questions` limits of the configuration, since layer 5), the seven document and index endpoints of section 11, the search endpoint of section 12, the schemas they use, and the shared answers every other `/v1` path gets (401, 403, 404, 429, 503). The client polls an index every 2 to 3 seconds until it is `ready` or `failed`; there is no live stream yet (layer 11). The contract notes that matter most to a frontend since layer 5 are in `api/README.md`: a fragment's text is shown as plain text, the resolve hash and a run's hash differ, and a search response can reach about 2.25 MB.
+The contract is OpenAPI 3.1 in [api/openapi.yaml](api/openapi.yaml) (version 0.7.0), explained in [api/README.md](api/README.md). It holds `GET /v1/health`, the six account endpoints of section 6, the seven configuration and profile endpoints of section 7 (`resolve` with `documentId` and `index`, and the `questions` limits of the configuration, since layer 5), the seven document and index endpoints of section 11, the search endpoint of section 12, the ask endpoint of section 14, the schemas they use, and the shared answers every other `/v1` path gets (401, 403, 404, 429, 503). The client polls an index every 2 to 3 seconds until it is `ready` or `failed`; there is no live stream yet (layer 11). The contract notes that matter most to a frontend since layer 5 are in `api/README.md`: a fragment's text is shown as plain text, the resolve hash and a run's hash differ, and a search response can reach about 2.25 MB. Since layer 6 the first of them is that an answer is plain text, never HTML or Markdown, and its links and images are never loaded automatically.
 
 > [!NOTE]
 > **Decision:** the API contract is OpenAPI 3.1 YAML in `docs/api/` (2026-11-26). A machine-readable contract lets the frontend be built (and its client generated or checked) without reading the backend code, and it is frozen in layer 11.
@@ -481,7 +484,7 @@ The audits of layer 1 found these; none was exploitable with the layer-1 code, b
 > - ~~Token revocation, `aud` and `iss` claims, and reading a fresh role from the database instead of trusting the one inside the token (layer 2).~~ Done in layer 2 (section 6, "Tokens and revocation").
 > - ~~A per-address limit before authentication, and a length cap on the email used in rate-limit keys (layer 2).~~ Done in layer 2 (section 6, "Limits").
 > - Requiring `CORS_ORIGINS` and `TRUSTED_PROXIES` to be set when the API is exposed (layers 11 and 13).
-> - A size cap on model responses (layer 6, when answers are read). Moved to layer 13 with O3, below (2026-11-27).
+> - ~~A size cap on model responses (layer 6, when answers are read).~~ Done on 2026-12-18 (section 5, "Model calls"); chat answers use the same cap since layer 6.
 > - Image and model digests (layers 5 and 13).
 
 The audits of layer 2 found these, which wait too:
@@ -501,15 +504,15 @@ The audits of layer 3 found these, which wait too:
 > [!NOTE]
 > **Decision:** these findings from the audit of layer 3 wait for the layer that makes them matter (2026-11-27):
 >
-> - The combination topK × neighbors × chunk size has no cap. A prompt-size budget against `num_ctx`, refusing what does not fit (layer 6).
+> - ~~The combination topK × neighbors × chunk size has no cap. A prompt-size budget against `num_ctx`, refusing what does not fit (layer 6).~~ Done in layer 6 for answers (section 14, D6).
 > - Settings within the caps that would make the small model fail every time and force an escalation, for example `minScore` 1 or `maxTokens` 1 in structured mode. Abstain instead of escalating when the user's own settings caused it, and cap escalations per user per day (layer 8).
 > - ~~Logout and login give a fresh per-user rate-limit counter, because its key holds the token version. A second counter by user id only (layer 10).~~ Done for the question limiter in layer 5 (`keyBy: "userId"`, section 12). The upload and index-creation counters, and the general limit, keep the token version in their key (I2 of layer 4 stays deferred to layer 10).
 > - ~~Never accept a snapshot or a hash from the client, and cache keys must include the user and the document or index ids (layer 5).~~ Done in layer 5 (section 12): the search schema has no such field, so Joi refuses it, with tests; layer 5 adds no cache, and a future one must key on the user, the index and the hashes.
 > - ~~Index-time settings in per-request overrides could trigger index builds. Refuse unless the index exists, and cap builds per user (layer 4).~~ Done in layer 4 (O7, section 11, "Decisions"): builds start only in the document services, and the builds are capped.
 > - CORS is open by default (already deferred to layers 11 and 13).
-> - Model digests in the snapshot (layers 5 and 13; layer 5 decided to leave them to 13, section 12, D2); ~~interim consumption caps (layers 5 and 6)~~ done for questions in layer 5 (section 12; layer 6 reuses them for answers); the harness exemption (layer 10); ~~a run kind in layer 5, so retrieval-only runs ignore the answer settings~~ done in layer 5 (D1).
+> - Model digests in the snapshot (layers 5 and 13; layer 5 decided to leave them to 13, section 12, D2); ~~interim consumption caps (layers 5 and 6)~~ done for questions in layer 5 (section 12) and reused for answers in layer 6 (section 14); the harness exemption (layer 10); ~~a run kind in layer 5, so retrieval-only runs ignore the answer settings~~ done in layer 5 (D1).
 > - The startup check does not verify that `rag_lab_api` still has only `SELECT` on `default_profile` (defence in depth).
-> - A top-level unknown field in a body still echoes its key whole (Joi's `"<key>" is not allowed`); only setting keys are cut.
+> - ~~A top-level unknown field in a body still echoes its key whole (Joi's `"<key>" is not allowed`); only setting keys are cut.~~ Done in layer 6 (section 14, D9).
 > - ~~There is no test yet for a default profile moved to another version while the server runs.~~ Done in layer 5: one test on resolve and one on the search, both a generic 500.
 
 The audits of layer 4 found these. Two are done, and the rest wait (see section 11 for what was built):
@@ -523,15 +526,15 @@ The audits of layer 4 found these. Two are done, and the rest wait (see section 
 > [!NOTE]
 > **Decision:** these findings from the audit of layer 4 wait for the layer that makes them matter (2026-11-27):
 >
-> - **O4, required for layer 6 and the owner's top priority.** The owner said to avoid prompt injection at all costs. The stored text of a document keeps invisible characters (zero-width, bidirectional controls, Unicode tag characters) that can hide instructions. Filtering them when the text is stored would break composed emoji and scripts such as Persian, so layer 6 must do three things when it builds the prompt: filter those characters, fence each chunk as quoted data, and instruct the model that document text is data and never instructions. The layer 6 planner must treat this as a must-have, with tests. It is also in [design section 13](design.md#13-build-order).
-> - I1: a malformed JSON or an unknown key can echo part of the sender's own body back to the sender. It goes to the shared middleware with the contract, in layer 6 or 11.
+> - ~~**O4, required for layer 6 and the owner's top priority.** The owner said to avoid prompt injection at all costs. The stored text of a document keeps invisible characters (zero-width, bidirectional controls, Unicode tag characters) that can hide instructions. Filtering them when the text is stored would break composed emoji and scripts such as Persian, so layer 6 must do three things when it builds the prompt: filter those characters, fence each chunk as quoted data, and instruct the model that document text is data and never instructions. The layer 6 planner must treat this as a must-have, with tests. It is also in [design section 13](design.md#13-build-order).~~ Done in layer 6, with tests (section 14, "The prompt"). The residual risk of visible instructions is listed below, with the layer 6 findings.
+> - ~~I1: a malformed JSON or an unknown key can echo part of the sender's own body back to the sender. It goes to the shared middleware with the contract, in layer 6 or 11.~~ Done in layer 6 (section 14, D9).
 > - I2 (layer 10): a new login starts the upload counter from zero, because the counters are keyed by user and token version (related to the per-user limit finding of layer 3, above).
 > - I6 (layer 10): the caps count indexes, not chunks, so a 300-character index costs about 17 times what a 5000-character one does. Layer 10's accounting should weigh the work.
 > - F6 (layer 13): the size of the connection pool.
 > - ~~O3 (layer 13): the answers of Ollama are read with no size limit.~~ Done on 2026-12-18 (section 5, "Model calls").
 > - O5 (layer 13): the model is identified by its name, not its digest (already deferred with the image and model digests).
 > - F9 (pending the owner's live test): a 5000-character chunk of dense text (CJK) may exceed the embedding model's context. With `truncate: false` the batch would fail instead of being cut. If it is confirmed, it is an evaluated value and goes through experiment E1.
-> - From the plan: chunk offsets and a `chunker` column (E1); cleanup of old `index_build_usage` rows; the GPU work of deleted builds in layer 10's accounting; queue positions as live events (layer 11); ~~the vector-index measurement, and resolve with a `documentId` (layer 5)~~ resolve with `documentId` is done in layer 5, and the harness that measures the vector index is built (the decision waits for its numbers, section 12); the model warm-up (layer 6); the owner's 1-day document lifetime (layer 13).
+> - From the plan: chunk offsets and a `chunker` column (E1); cleanup of old `index_build_usage` rows; the GPU work of deleted builds in layer 10's accounting; queue positions as live events (layer 11); ~~the vector-index measurement, and resolve with a `documentId` (layer 5)~~ resolve with `documentId` is done in layer 5, and the harness that measures the vector index is built (the decision waits for its numbers, section 12); ~~the model warm-up (layer 6)~~ done in layer 6 (section 14, D8); the owner's 1-day document lifetime (layer 13).
 
 > [!NOTE]
 > **Decision:** closed by layer 5 (2026-11-27): ~~the leftovers of F12/I9~~ (nine log sites took an error object; all fixed and scanned, section 5 "Logging"), ~~the disabled users' queued builds counting toward `MAX_QUEUED_INDEX_BUILDS`~~ (D9 (b), section 12), ~~interim consumption caps for questions~~ (section 12), ~~a run kind~~ (D1), ~~never accept a snapshot or a hash from the client~~ (D1 and the schema), and ~~the missing test for a default profile at another version~~.
@@ -546,13 +549,13 @@ The audits of layer 5 found these. They wait for the layer that makes them matte
 > - O1 (layer 10): per-account caps for the harness account, instead of the owner raising the caps in `.env` for a sweep.
 > - O3 (layer 13): a model digest stored with each index, and a 409 when a question's digest differs from its index's (D2; the harness only records the digests).
 > - ~~O5 (layer 13): the body size of Ollama's answers is not limited (the same as O3 of layer 4; the cheap part, the range of `prompt_eval_count`, is done).~~ Done on 2026-12-18 (section 5, "Model calls").
-> - I2 (documented; the budget is layer 6's): a search response can reach about 2.25 MB at the largest `topK`, `neighborWindow` and `chunkSize`. It is in the contract notes; the prompt budget of layer 6 is the separate, real limit.
+> - I2 (documented; the budget is layer 6's): a search response can reach about 2.25 MB at the largest `topK`, `neighborWindow` and `chunkSize`. It is in the contract notes; the prompt budget of layer 6 is the separate limit of an answer and does not apply to a search.
 > - F10 (documented): the resolve hash never equals a run's hash, because they cover different settings. It is a contract note, not a change.
 > - I7 (a contract note): the frontend must show fragment text as plain text, never as HTML.
 > - I10 (documented): the harness reads the models' digests from its own `OLLAMA_BASE_URL`, which is not checked against the API's.
-> - A cancel releases the model's turn while Ollama may still be working on the request (layer 6, with the answers).
+> - ~~A cancel releases the model's turn while Ollama may still be working on the request (layer 6, with the answers).~~ Decided in layer 6: the turn is still released at the abort, and an aborted long generation was measured to free Ollama at once (section 14, D11).
 > - I3 (layers 11 and 13): CORS stays open by default and the image and model digests are not pinned (already deferred above).
-> - Also still deferred, from the plan: I1 and the echo of top-level unknown keys (the shared middleware, layer 6 or 11; the new routes inherit it), I6 (layer 10), the startup check of the API role's grants (layer 13, defence in depth), the prompt budget (layer 6), caps on escalations (layer 8), O4 (layer 6), F9 (the harness reports failed indexes; the 5000-character dense-text finding stays with the owner's live test), cleanup of old `index_build_usage` and `question_usage` rows (layer 10 or 13; runs are kept as history), the 1-day document lifetime (layer 13), the model warm-up (layer 6; the harness leaves its first search out of the latency), CORS and `TRUSTED_PROXIES` (layers 11 and 13), F6 the pool size (layer 13), and the in-memory admission (one process only; layer 13 revisits it).
+> - Also still deferred, from the plan: I6 (layer 10), the startup check of the API role's grants (layer 13, defence in depth), caps on escalations (layer 8), F9 (the harness reports failed indexes; the 5000-character dense-text finding stays with the owner's live test), cleanup of old `index_build_usage` and `question_usage` rows (layer 10 or 13; runs are kept as history), the 1-day document lifetime (layer 13), CORS and `TRUSTED_PROXIES` (layers 11 and 13), F6 the pool size (layer 13), and the in-memory admission (one process only; layer 13 revisits it). ~~I1 and the echo of top-level unknown keys, the prompt budget, O4 and the model warm-up.~~ Done in layer 6 (section 14); the harness still leaves its first search out of the latency.
 
 > [!NOTE]
 > **Decision:** these items stay open after the byte cap on Ollama's answers (2026-12-18):
@@ -560,7 +563,23 @@ The audits of layer 5 found these. They wait for the layer that makes them matte
 > - The 200-character snippet of a GET error answer reaches the log without removing control characters, so the model server could inject log lines (already so before; low).
 > - The 800-byte bound on the body of a GET error answer is not pinned by a test.
 > - The harness's `src/eval/apiClient.ts` reads the API's answers with no byte limit (already so before; the harness belongs to another task).
-> - A future `/api/chat` or streamed (NDJSON) answer needs its own cap, derived from its token caps and read line by line (layers 6 and 11).
+> - ~~A future `/api/chat` answer needs its own cap (layer 6).~~ Decided in layer 6: a chat answer is read with the same cap (section 14, D7). A streamed (NDJSON) answer still needs its own, derived from its token caps and read line by line (layer 11).
+
+The audits of layer 6 (2026-12-29) found nothing critical or high. One suspicion was refuted by a live test: `[img-0]` does not break an answer. What was fixed is in section 14; the rest waits:
+
+> [!NOTE]
+> **Decision:** these findings from layer 6 wait for the layer that makes them matter (2026-12-29). The letters and numbers are the ones of layer 6's audit, not the same findings as items of earlier layers with the same name.
+>
+> - **Residual risk of injection (O4).** Visible instructions in a document still reach a 4B model. The impact is bounded: the model has no tools, nothing is fetched, and it reads only the caller's own document.
+> - An adversarial set that measures visible injection, compared by prompt id (layer 7/E2).
+> - Recalibrating `PROMPT_TOKEN_MARGIN` from the stored estimates and counts (E2). An exact fit needs the tokenizer (layer 9).
+> - O6 (layer 10): a daily total of questions for all users together.
+> - F3 (layer 10): measuring the index before admission (10 to 25 ms of CPU for the largest document at the default cap, plus the read, bounded today by the per-minute limit).
+> - O7 (an evaluated change, through the experiment loop): the filename repeated in every fragment of the prompt.
+> - O8 (an evaluated change, through the experiment loop): embedding the filtered text.
+> - Layer 4's `sanitizeText` deletes form feeds, vertical tabs and U+0085 at upload, which can join words of text taken from PDFs. Not fixed in layer 6.
+> - F7 (layer 13): a forced shutdown can leave one question uncounted.
+> - The cap of a streamed answer (NDJSON, layer 11).
 
 ## 10. Process metrics
 
@@ -597,7 +616,7 @@ Everything it stores goes to `RAG_LAB_DATA_DIR\usage\`: `calls.jsonl` (one recor
 > **Decision:** one loop runs at a time (2026-11-26, confirmed by the owner), so that costs do not run away. In layer 1 it did not hold (pull requests #1 and #2 overlapped it), which is why the attribution handles overlaps instead of assuming there are none.
 
 > [!NOTE]
-> **Decision:** cost is the "API-equivalent cost": what the tokens would cost on the Claude API, from `.claude/metrics/prices.json` (taken from the `claude-api` skill, prices of 2026-11-03) (2026-11-26). A subscription plan bills differently, so it is a measure for comparing loops, not a bill. Thinking tokens are inside the output and are not charged twice. A price that cannot be computed (an unknown model, a missing rate, web searches) is never guessed: the report says the cost is incomplete and why. Claude Code's own running estimate is shown for comparison only, and a gap between the two is reported, not corrected.
+> **Decision:** cost is the "API-equivalent cost": what the tokens would cost on the Claude API, from `.claude/metrics/prices.json` (taken from the pricing page of the Claude API docs, prices of 2026-12-29) (2026-11-26). A subscription plan bills differently, so it is a measure for comparing loops, not a bill. Thinking tokens are inside the output and are not charged twice. A price that cannot be computed (an unknown model, a missing rate, web searches) is never guessed: the report says the cost is incomplete and why. Claude Code's own running estimate is shown for comparison only, and a gap between the two is reported, not corrected.
 
 > [!NOTE]
 > **Decision:** each pull request gets a process report, in `docs/process/NN-<name>.md` and in the pull request body (2026-11-26): decisions the AI took without asking, plan against what was done, findings funnel, test quality, rework, and the generated usage part. The orchestrator writes it, because it measures the agents' own work, and the docs-keeper may not write `docs/process/`.
@@ -648,7 +667,7 @@ The browser extracts the text; the server never receives a file. `sanitizeText` 
 
 The text is stored with its line breaks. The chunker is RAG Web's `chunkText` as it is: whole words, every run of whitespace (line breaks included) collapsed to one space, no overlap, a word longer than a chunk cut by code point so a pair of surrogates is never split, and a size in characters of at least 2. Each index applies it to the stored text at its own size, so any size can be built later without uploading again.
 
-Invisible characters other than those removed above (zero-width characters, direction controls, Unicode tag characters) stay in the stored text on purpose. See the deferred finding O4 in section 9: layer 6 must filter them when it builds a prompt.
+Invisible characters other than those removed above (zero-width characters, direction controls, Unicode tag characters) stay in the stored text on purpose. Layer 6 filters them when it builds a prompt (section 14, "The prompt").
 
 ### Index states
 
@@ -799,7 +818,7 @@ The tests use the fake Ollama of `test/doubles/fakeOllama.ts`, which gained the 
 
 ## 12. Retrieval and runs (layer 5)
 
-The first route that calls a model while a request waits: `POST /v1/documents/:id/search` embeds a question, searches one ready index of the user's document exactly, and returns the matching chunks with their neighbors. It also stores one run for each search, and a retrieval-only harness (`npm run eval:retrieval`) measures recall and latency through the API. There are no answers yet (layer 6). The routes follow the layered pattern (`documents.routes.ts`, `runs.controller.ts`, `runs.service.ts`, `runs.validator.ts`, plus `retrieval.service.ts`, `questionAdmission.service.ts` and `configurationPreview.service.ts`); the exact bodies, messages and status codes are in the [API contract](api/openapi.yaml). The design is in [design sections 4, 7 and 12](design.md#4-configuration-as-data).
+The first route that calls a model while a request waits: `POST /v1/documents/:id/search` embeds a question, searches one ready index of the user's document exactly, and returns the matching chunks with their neighbors. It also stores one run for each search, and a retrieval-only harness (`npm run eval:retrieval`) measures recall and latency through the API. Answers are layer 6's sibling route (section 14). The routes follow the layered pattern (`documents.routes.ts`, `runs.controller.ts`, `runs.service.ts`, `runs.validator.ts`, plus `retrieval.service.ts`, `questionAdmission.service.ts` and `configurationPreview.service.ts`); the exact bodies, messages and status codes are in the [API contract](api/openapi.yaml). The design is in [design sections 4, 7 and 12](design.md#4-configuration-as-data).
 
 ### Endpoints
 
@@ -823,7 +842,7 @@ A refusal at any step stores nothing, and counts toward the day only after the e
 
 ### The runs table
 
-`runs` (migration 009): `id`, `user_id` (`ON DELETE CASCADE`), `kind` (`retrieval`), `status` (`matched` or `no_match`), `profile_id`, `document_id` and `index_id` (each `ON DELETE SET NULL`), `configuration` (jsonb, an object whose `kind` equals the row's), `configuration_hash` (64 hex characters), `question_hash` (64 hex characters) and `question_characters` (1 to 1000), `fragments` (a jsonb array of `{ chunkIndex, retrieval, score? }`, never text), `embedding_tokens` (at least 0), the four timings in milliseconds (`wait_ms`, `embedding_ms`, `retrieval_ms`, `total_ms`: `double precision` with `BETWEEN 0 AND 3600000`, which also refuses NaN) and `created_at`. Indexes on `(user_id, created_at)`, `configuration_hash` and each of the three foreign keys. The API role is insert-only (`UPDATE` and `DELETE` revoked); the foreign-key actions run as the owner, so deleting a profile, a document or an index still works (a test proves it with the API role).
+`runs` (migration 009; migration 010 adds answers, section 14): `id`, `user_id` (`ON DELETE CASCADE`), `kind` (`retrieval`, or `answer` since layer 6), `status` (for a search `matched` or `no_match`), `profile_id`, `document_id` and `index_id` (each `ON DELETE SET NULL`), `configuration` (jsonb, an object whose `kind` equals the row's), `configuration_hash` (64 hex characters), `question_hash` (64 hex characters) and `question_characters` (1 to 1000), `fragments` (a jsonb array of `{ chunkIndex, retrieval, score? }`, never text), `embedding_tokens` (at least 0), the four timings in milliseconds (`wait_ms`, `embedding_ms`, `retrieval_ms`, `total_ms`: `double precision` with `BETWEEN 0 AND 3600000`, which also refuses NaN) and `created_at`. Indexes on `(user_id, created_at)`, `configuration_hash` and each of the three foreign keys. The API role is insert-only (`UPDATE` and `DELETE` revoked); the foreign-key actions run as the owner, so deleting a profile, a document or an index still works (a test proves it with the API role).
 
 `question_usage` (migration 009): `id` (identity), `user_id` (`ON DELETE CASCADE`), `used_at`, an index on `(user_id, used_at)`, insert-only for the API role like `index_build_usage`.
 
@@ -831,7 +850,7 @@ A refusal at any step stores nothing, and counts toward the day only after the e
 
 | Limit | Variable (default, range) | Over it | Counts |
 |---|---|---|---|
-| Questions per minute | `QUESTIONS_PER_MINUTE` (10, 1 to 1000) | 429 | per user id (a logout and a login do not reset it), every request, before the body is read; in memory; separate from the upload and index counters |
+| Questions per minute | `QUESTIONS_PER_MINUTE` (10, 1 to 1000) | 429 | per user id (a logout and a login do not reset it), every search and answer request, one counter for both, before the body is read; in memory; separate from the upload and index counters |
 | Questions per day | `MAX_QUESTIONS_PER_DAY` (30, 1 to 100000) | 429 | the user's `question_usage` rows of the last 24 hours |
 | One question in all | `MAX_QUESTION_SECONDS` (60, 1 to 90) | 503 waiting, 504 after | the wait for the turn and the model's work share this time |
 | Questions waiting | `MAX_WAITING_QUESTIONS` (20, 1 to 1000) | 503 | questions waiting for the turn, all users together; indexing batches are not counted |
@@ -905,7 +924,7 @@ The search, the caps, the timeouts and the turn have their own route tests with 
 > **Decision (D4):** the question is not stored (2026-11-27, the owner's decision): only its hash and its length. A question can quote a document the user later deletes. Pairing works by hash, and layer 10 decides whether history needs the text.
 
 > [!NOTE]
-> **Decision (D5):** the daily cap of questions (2026-11-27, the owner's decision, changed in round 2 with the owner's approval). The plan counted the user's stored `runs` of the last 24 hours, so a failure of the model server cost nothing and needed no give-back code, but a client that hung up while the embedding ran was not counted at all, and could repeat the question for free. Now `MAX_QUESTIONS_PER_DAY` counts the rows of `question_usage`, an insert-only table (mirroring `index_build_usage`): one row is written when the embedding returns, or when the client hangs up after the request reached Ollama. A hang-up while waiting for the turn, a 503, a 504 and a malformed answer write none. The usage row stays even when the run is not stored afterwards (the index was deleted meanwhile, or the time ran out): the model did the work. Layer 6 decides whether a cancelled answer counts.
+> **Decision (D5):** the daily cap of questions (2026-11-27, the owner's decision, changed in round 2 with the owner's approval). The plan counted the user's stored `runs` of the last 24 hours, so a failure of the model server cost nothing and needed no give-back code, but a client that hung up while the embedding ran was not counted at all, and could repeat the question for free. Now `MAX_QUESTIONS_PER_DAY` counts the rows of `question_usage`, an insert-only table (mirroring `index_build_usage`): one row is written when the embedding returns, or when the client hangs up after the request reached Ollama. A hang-up while waiting for the turn, a 503, a 504 and a malformed answer write none. The usage row stays even when the run is not stored afterwards (the index was deleted meanwhile, or the time ran out): the model did the work. Layer 6 decided that a cancelled answer counts once its embedding was done or its request was sent (section 14, D3).
 
 > [!NOTE]
 > **Decision (D6):** the interim caps are the variables, defaults and ranges of the table above, with RAG Web's values (2026-11-27, the owner's decision): one question at a time per user as a constant, a waiting cap that counts questions only (indexing has its own cap; RAG Web counted the whole line, which here would include the indexing waiter), and one deadline for the wait and the embedding. Layer 6 reuses them.
@@ -974,7 +993,7 @@ The search, the caps, the timeouts and the turn have their own route tests with 
 > **Decision (the harness does not retry a 504):** only a 503 is retried, up to three more times (2026-11-27, the owner's decision). A 504 says the question already used all the time it had, and asking again would spend another question of the day on the same model server. A daily 429 stops the sweep; a 429 that says when its window resets is waited out.
 
 > [!NOTE]
-> **Decision (a closed socket at the controller):** the search controller aborts at once when the request is destroyed or the response closed (2026-11-27, the owner's decision). A client that hung up while its request waited in a middleware never raises "close" again, so without this the question would be admitted and embedded for nobody.
+> **Decision (a closed socket at the controller):** the question controllers abort at once when the response is closed or the connection is gone, `res.closed || req.socket.destroyed` (2026-11-27, the owner's decision; the test changed on 2026-12-29, decided by the orchestrator, section 14). A client that hung up while its request waited in a middleware never raises "close" again, so without this the question would be admitted and embedded for nobody.
 
 > [!NOTE]
 > **Decision (question types, D1: the shape of the results):** the numbers by type go in `summary.json` under `sizes["<size>"].byType["<type>"]` (last key; `null` for an untyped set), with the overall's recall keys and no latency or tokens (2026-12-11, the owner's decision, approved with the plan). `manifest.json` gets `set.questionTypes` and every `runs.jsonl` line gets `questionType`. The printed summary has one compact line per type (hit@k for the answerable types; the found-nothing count and the top-1 score for `unanswerable`), with the detail only in `summary.json`: the owner chose the compact line over a full block per type. There is no format version field. The shape is made for the playground analytics of layer 10 to read directly; no chart is built now.
@@ -1010,6 +1029,119 @@ The search, the caps, the timeouts and the turn have their own route tests with 
 > **Decision (question types, audit: control characters in ids):** the loader refuses a case id with a control character (C0, DEL or C1: U+0000 to U+001F and U+007F to U+009F), naming the case by its 1-based position and never echoing the id (2026-12-11, from the audit's finding F3, confirmed by the finding-verifier). The orchestrator chose the character class without asking the owner; the owner can reverse it. An id reaches the terminal and the logs, where such a character could move the cursor or start a terminal sequence.
 
 The output comments of the harness (`results.ts`, `retrievalHarness.ts`) say that the results hold the documents' file names as well as ids and numbers, and that they go only to the private data folder and the operator's terminal. `timings.waitMs` is the wait for the model's turn only; the wait for the day's count is not part of it.
+
+## 14. Answers (layer 6)
+
+`POST /v1/documents/:id/ask` answers a question about one of the caller's documents with `qwen3.5:4b`. It is the sibling of `/search` (section 12): the same resolver, ready index, admission, `question_usage`, 60 s deadline, model turn, exact retrieval and run insert, plus one chat, a prompt built from filtered and fenced text, a budget against the context window, the answer statuses and citations, and a run of kind `answer`. The code is in `runs.service.ts` (`askDocumentService`) and in the utils `promptText`, `answerPrompt`, `promptBudget`, `citations`, `answerStatus`, `structuredAnswer` and `answerMarkup`; the fixed values are in `config/answers.config.ts`. The exact bodies, messages and status codes are in the [API contract](api/openapi.yaml). It is numbered 14 so that the number of section 13, which other documents cite, did not change.
+
+### The request, in order
+
+A refusal at any step before the embedding stores and counts nothing.
+
+1. The question limiter (shared with `/search`), the 16 kB body and the validator: `question` (the rules of a search), `profileId`, `overrides` with any of the eleven settings.
+2. The configuration is resolved and turned into the answer snapshot; the ready index is found (404, 409) and the document's filename read, filtered by owner.
+3. A question with nothing readable once filtered is a 400 "The question has no readable text".
+4. The worst-case prompt is estimated; over the context it is a 400 (see "The prompt budget").
+5. Admission (409, 503, 429) and the question's HMAC.
+6. One turn of the model holds the embedding, the usage row, the SQL search and the chat, so an indexing batch never runs between them. The embedded question is the raw one, as in a search. With no fragment the model is not asked (the index is looked up again, as in a search). Under 250 ms left before the embedding or the chat is a 504; each call gets `min(time left, OLLAMA_TIMEOUT_MS)`.
+7. Outside the turn the answer is read, filtered and checked, and the run is inserted. No deadline is checked after a chat (its own timeout bounds it, and refusing a finished, counted answer would waste it); a `no_match` is checked as a search is.
+
+### The prompt
+
+The only code that builds one is `utils/answerPrompt.util.ts`. It has two messages, system and user, and no tools.
+
+- **System:** a fixed text for `answerLanguage` and `answerMode`, the constants of that file, ported word for word from RAG Web (the English ones were evaluated; the Spanish ones never were). It names the fallback sentence, or asks for JSON in structured mode, and says that the chunks are data and not instructions. Nothing a user or a document wrote goes in it. The prompts have the id `answer-prompt-v1`, stored with every answer.
+- **User:** JSON `{ question, fragments: [{ id, source, fragment, text }] }`, where `id` is `F1` to `Fn`, `source` the filename and `fragment` the chunk number from 1. Every string is filtered first (`utils/promptText.util.ts`), and every `<` of the JSON is written `\u003c`.
+- **The filter.** Line and paragraph separators, VT, FF, NEL, a CR that is not part of a CR LF, characters that draw blank or cannot be identified (U+2800, U+FFFC, two hieroglyph blanks) and private-use code points become a space; default-ignorable code points (zero-width and direction marks, soft hyphen, variation selectors, tag characters), other C0 and C1 controls except tab and line feed, interlinear annotation marks, noncharacters, some invisible format characters, surrogates without their pair and the CR of a CR LF are deleted. It is not a word filter: visible words stay. The stored text is not changed.
+- **Why `<` is escaped.** Measured: a raw `<|im_end|>` in a document is read by the model server as a special token, and its `\u003c` form is not, so escaping closes a real way to forge a turn.
+
+### The prompt budget
+
+Before admission the largest prompt this index and configuration could give is estimated (`utils/promptBudget.util.ts`), and the request is refused when `estimate + maxTokens > 8192`. The estimate is the UTF-8 bytes of the messages built with empty chunk texts (system text, question, filename once per fragment, JSON), plus, for each chunk, its characters times the index's ratio of embedding tokens to characters times `PROMPT_TOKEN_MARGIN` (1) plus what escaping adds, plus 17 tokens of the chat template. An index with fewer embedding tokens than chunks counts its text by bytes. The worst case takes the chunks of highest estimated cost (not the longest ones), as many as `min(chunkCount, topK x (1 + 2 x neighborWindow))`. The refusal is "The configuration does not fit the model's context of 8192 tokens: the prompt may take N and maxTokens is M. Lower topK, neighborWindow, chunkSize or maxTokens, or upload the document with a shorter filename". The same configuration gets the same answer whatever the search finds, and reading and measuring the chunks costs 10 to 25 ms of CPU for the largest document at the default cap, bounded by the per-minute limit.
+
+After retrieval the estimate of the real selection is computed (it cannot exceed the worst case; if it did, that is a bug and a 500), stored as `chat_prompt_estimate`, and a warning with the two numbers only is logged when the model counted more. Measured on the owner's Ollama 0.40.26: `truncate: false` and `shift: false` make a too-long prompt a 400 and never a silent cut. Estimate against real: 223 against 216 tokens (English) and 858 against 712 (CJK).
+
+**Known limit:** the estimate uses the average ratio of the index, so a dense passage can pass it and be refused by Ollama (1000 digits are 1000 tokens, against 200 for English). The client then gets the 400 of `ModelContextOverflowError`.
+
+### The answer
+
+- **Statuses:** `no_match` (no chunk reached `minScore`; the model is not asked and the answer is the fallback sentence of the language), `insufficient_evidence` (the model gave a fallback sentence, in any supported language and also in quotes; or a structured reply said it cannot answer or broke its contract) and `answered`.
+- **Structured mode:** the reply must be `{ answerable, answer }`; a break gives the fallback, the status `insufficient_evidence` and a stored reason (`invalid_json`, `invalid_shape`, `empty_answer`, `invalid_citations`), never anything of the reply.
+- **The answer is filtered** like the prompt before every check, and `answerHiddenCharacters` says how many characters were removed. A baseline answer with nothing visible left is a malformed answer (500, counted, no run).
+- **Citations:** `citations` holds the cited ids that were sent, only for `answered`. A baseline answer keeps an invented id in its text with `citationsValid: false` and stays `answered`. `citationsValid` means the cited ids exist and are not turned into links, not that a fragment supports the claim.
+- **Links:** `answerHasLinks` says the returned text holds a link, an image or markup (`utils/answerMarkup.util.ts`); the text is never changed. The answer is plain text by contract: never rendered as HTML or Markdown, its links and images never loaded automatically. `false` is a heuristic, not a guarantee.
+- **Known gaps of the citation rule**, where `citationsValid` stays true although `answerHasLinks` says true: a definition indented four or more spaces inside a list item, and a citation inside another link's text.
+- **The response** is the run plus `answer`, the fragments with their stored text and `hiddenCharacters`, `answerHiddenCharacters`, `answerHasLinks` and `filteredCharacters`. `answerHiddenCharacters` and `answerHasLinks` are not stored: migration 010 has no column for them. Thinking is never returned or stored.
+
+### The run
+
+Migration `010_answer_runs.sql` lets `runs.kind` be `answer` and its status `answered`, `insufficient_evidence` or `no_match`, and adds nullable columns: `chat_prompt_estimate`, `chat_prompt_tokens`, `chat_eval_tokens`, `chat_ms`, `chat_load_ms`, `chat_prompt_ms`, `chat_eval_ms`, `chat_finish`, `answer_characters`, `filtered_characters`, `citations` (an array of ids), `citations_valid` and `structured_failure`. One CHECK says which of them each kind and status holds, written so that no branch can be NULL. A retrieval run has them all NULL and no `fixed` in its configuration. No new grant: the API role stays insert-only. No question, answer, chunk or filename text is stored.
+
+### Tests
+
+`ask*.test.ts` under `test/routes/` run the route with the fake Ollama; the utils, the chat wrapper and the new checks of the table have their own tests. `test/integration/ollamaChat.live.test.ts` talks to a real Ollama and is skipped unless `RAG_LAB_LIVE_OLLAMA_URL` names one. No test can show that a 4B model ignores a plainly visible instruction inside a fragment; that needs the adversarial set of layer 7/E2 (section 9).
+
+### Decisions
+
+> [!NOTE]
+> **Decision:** the owner approved the plan of layer 6, with migration 010, on 2026-12-26. D1 to D12 below are the plan's; the two of 2026-12-29 come from the audit.
+
+> [!NOTE]
+> **Decision (D1):** no version bump: `CONFIGURATION_VERSION` stays 1 (2026-12-26, the owner's decision). An answer stores and hashes `{ kind: "answer", version, settings, fixed }`; `kind` and `fixed` tell the shapes apart. The fixed values are not settings, and the version is the version of the settings. A bump would have changed every resolve and retrieval hash although no setting changed.
+
+> [!NOTE]
+> **Decision (D2):** the path is `POST /v1/documents/:id/ask` (2026-12-26, the owner's decision): the sibling of `/search`, and the path of RAG Web.
+
+> [!NOTE]
+> **Decision (D3):** an answer counts toward the day like a search (2026-12-26, the owner's decision): one `question_usage` row when the embedding is back, or when the client hung up after the request was sent. A chat that fails, is cancelled or times out afterwards still counts, because the GPU did the work and a free failure would be a free way to use it. A `no_match` counts.
+
+> [!NOTE]
+> **Decision (D4):** every `<` of the user message is escaped as `\u003c` (2026-12-26, the owner's decision). The models' special tokens all start with `<`, so no list of tokens is needed, and `JSON.parse` gives the text back. The cost is that code or math with `<` reads escaped.
+
+> [!NOTE]
+> **Decision (D5):** the evaluated system texts are used word for word, with no new sentence (2026-12-26, the owner's decision). They already say that the chunks are data and not instructions; an added sentence would be a text nobody evaluated. E2 may compare one, by prompt id.
+
+> [!NOTE]
+> **Decision (D6):** the prompt budget is estimated from the index's ratio, checked before admission on the worst case, and refused with a 400; `PROMPT_TOKEN_MARGIN` is 1 as an interim value (2026-12-26, the owner's decision), to be recalibrated in E2. An underestimate is a loud error of the model server, never a silent cut, because `truncate` and `shift` are false.
+
+> [!NOTE]
+> **Decision (D7):** a chat answer is read with the cap of every Ollama answer, `MAX_OLLAMA_ANSWER_BYTES` (2026-12-26, the owner's decision): about 468 bytes per token at the largest `maxTokens`. A longer answer is malformed. A streamed answer's cap is layer 11's.
+
+> [!NOTE]
+> **Decision (D8):** the server warms up the models at startup (2026-12-26, the owner's decision, against the planner's recommendation). After the database check, in the background and never delaying `listen`, it embeds a short text and then loads the chat model with an empty list of messages and the same `num_ctx` (another one would load it again). After the audit each load takes its own model turn, the embedding model first, so a question that arrives meanwhile waits for one load and not both; while it loads, a question can get a 503 "busy". Each load has `OLLAMA_TIMEOUT_MS`, a failure is logged by name and code only, and a shutdown aborts it. Measured: the first load of the chat model after a boot took 66 s, longer than the 60 s question limit, and a reload after an unload about 7 s, so the warm-up covers the case where the first question would be a 504.
+
+> [!NOTE]
+> **Decision (D9):** the layer 4 finding I1 is fixed (2026-12-26, the owner's decision): a body that is not JSON is a 400 "The request body is not valid JSON", because the parser's own message quotes the body, and an unknown top-level key is echoed cut to 64 characters.
+
+> [!NOTE]
+> **Decision (D10):** `/search` and `/ask` share one per-minute counter (2026-12-26, the owner's decision): it is a cap on questions.
+
+> [!NOTE]
+> **Decision (D11):** the model turn is released as soon as a call is aborted (2026-12-26, the owner's decision). Measured: aborting a long generation frees Ollama at once.
+
+> [!NOTE]
+> **Decision (D12):** invisible characters are removed from the model's answer before the checks and the response, and counted (2026-12-26, the owner's decision). A person reads the answer, and hidden or direction-changing text could mislead.
+
+> [!NOTE]
+> **Decision (F1: a prompt the model server refuses):** the body of a chat's 400 is read, at most 800 bytes and about 1 s, only to recognise "context size" (2026-12-29, the owner's decision), a bounded exception to D5 of the Ollama answer cap. The client gets a 400 with a fixed message instead of a generic 500, the question counts, and the body never reaches a log or a response. Every other POST error body is still cancelled unread.
+
+> [!NOTE]
+> **Decision (O1: links in an answer):** a citation turned into a link does not count as valid, which changes the citation rule ported from RAG Web, and the response has `answerHasLinks`; the text is never changed (2026-12-29, the owner's decision). A document could make the model write a link or an image whose address carries the question to someone else, so the answer is plain text by contract.
+
+> [!NOTE]
+> **Decision (taken without asking: the wider filter):** private-use and blank-drawing characters and lone separators become a space, and noncharacters are deleted (2026-12-29, decided by the orchestrator; the owner can reverse it).
+
+> [!NOTE]
+> **Decision (taken without asking: an answer with nothing visible):** a baseline answer that is empty once filtered is a malformed answer, a 500 that is counted (2026-12-29, decided by the orchestrator; the owner can reverse it). It is what an empty answer already is.
+
+> [!NOTE]
+> **Decision (taken without asking: what the response adds):** `answerHiddenCharacters` and `answerHasLinks` are returned and not stored, because migration 010 has no column for them, and the response also has `filteredCharacters` (2026-12-29, decided by the orchestrator; the owner can reverse it).
+
+> [!NOTE]
+> **Decision (taken without asking: when the client is gone):** the client counts as gone when `res.closed || req.socket.destroyed` (2026-12-29, decided by the orchestrator; the owner can reverse it). `req.destroyed` is also true after a compressed body is read, so since layer 5 a gzip body on `/search` was always a 503.
+
+> [!NOTE]
+> **Decision (taken without asking: the budget is measured before admission):** reading and measuring the index happens before the question is admitted (2026-12-29, decided by the orchestrator; the owner can reverse it): 10 to 25 ms of CPU for the largest document at the default cap plus the read, bounded by the per-minute limit.
 
 ## 13. Experiments (E1)
 

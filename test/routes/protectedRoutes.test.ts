@@ -134,6 +134,22 @@ describe("the configuration, profile and document routes", () => {
     });
 });
 
+describe("the ask route of layer 6", () => {
+    it("asks for a token, and with a valid one is mounted: it does not answer 'Route not found'", { timeout: 15_000 }, async () => {
+        const route = `/v1/documents/${randomUUID()}/ask`;
+        const anonymous = await request(app).post(route);
+
+        assert.equal(anonymous.status, 401);
+        assert.deepEqual(anonymous.body, { message: "Authentication token is missing" });
+
+        const user = await createTestUser({ email: "asker@example.com" });
+        const response = await request(app).post(route).set(...user.auth);
+
+        assert.notEqual(response.body.message, "Route not found", JSON.stringify(response.body));
+        assert.notEqual(response.status, 401);
+    });
+});
+
 describe("requests per minute to the protected routes", () => {
     it("counts every protected request of a user, and each user apart", { timeout: 10_000 }, async () => {
         const ana = await createTestUser({ email: "ana@example.com" });
