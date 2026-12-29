@@ -62,6 +62,22 @@ export const getDocumentByIdService = async (userId: string, id: string): Promis
     return (await withIndexes(rows))[0];
 };
 
+// The filename of one of the caller's documents, which an answer shows the model next to each chunk. A document that is not
+// the caller's is the usual 404.
+export const getDocumentFilenameService = async (userId: string, id: string): Promise<string> => {
+    if (!isUuid(id)) {
+        throw new AppError(404, NOT_FOUND_MESSAGE);
+    }
+
+    const { rows } = await pool.query<{ filename: string }>("SELECT filename FROM documents WHERE id = $1 AND user_id = $2", [id, userId]);
+
+    if (rows.length === 0) {
+        throw new AppError(404, NOT_FOUND_MESSAGE);
+    }
+
+    return rows[0].filename;
+};
+
 const countDocumentsOf = async (queryable: Pool | PoolClient, userId: string): Promise<number> => {
     const { rows } = await queryable.query<{ count: number }>("SELECT count(*)::int AS count FROM documents WHERE user_id = $1", [userId]);
 

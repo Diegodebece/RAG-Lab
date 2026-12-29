@@ -1,7 +1,9 @@
 import { pool } from "../config/db.config.js";
+import type { IndexTextMeasures } from "../types/answers.type.js";
 import type { ChunkText, ScoredChunk } from "../types/chunks.type.js";
 import type { Fragment } from "../types/runs.type.js";
 import { buildFragments, getNeighborIndexes } from "../utils/fragments.util.js";
+import { measureChunkText } from "../utils/promptBudget.util.js";
 
 // the question-time settings the search itself reads, from the resolved configuration
 interface FragmentOptions {
@@ -47,4 +49,20 @@ export const findFragmentsService = async (userId: string, indexId: string, ques
     );
 
     return buildFragments(matches, neighbors, options.neighborWindow);
+};
+
+// What the prompt budget of an answer needs of one index: every chunk measured as the model would read it, with their count
+// and their total characters. Only the text is read. Another user's index gives nothing, like the search above.
+export const getIndexTextStatsService = async (userId: string, indexId: string): Promise<Omit<IndexTextMeasures, "embeddingTokens">> => {
+    const { rows } = await pool.query<{ text: string }>(
+        `SELECT c.text
+         FROM chunks c
+         JOIN document_indexes di ON di.id = c.index_id
+         JOIN documents d ON d.id = di.document_id
+         WHERE c.index_id = $1 AND d.user_id = $2 AND di.status = 'ready'`,
+        [indexId, userId]
+    );
+    const chunks = rows.map((row) => measureChunkText(row.text));
+
+    return { totalCharacters: chunks.reduce((sum, chunk) => sum + chunk.characters, 0), chunkCount: chunks.length, chunks };
 };
