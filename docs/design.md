@@ -2,7 +2,7 @@
 
 Status: design agreed on 2026-11-25 in a conversation held in the RAG Web project. Building follows the order in
 section 13; layer 1 (Foundations) and layer 2 (Accounts and authentication) were built on 2026-11-26, and layer 3
-(Configuration as data), layer 4 (Documents and indexes) and layer 5 (Retrieval endpoint) on 2026-11-27; the harness reports its metrics by question type since 2026-12-11. Every session
+(Configuration as data), layer 4 (Documents and indexes) and layer 5 (Retrieval endpoint) on 2026-11-27; the harness reports its metrics by question type since 2026-12-11; layer 6 (Questions) was built in December 2026, from a plan the owner approved on 2026-12-26. Every session
 and agent working on RAG Lab reads this file first. Decisions change only with the owner's approval, and
 each change is recorded here.
 
@@ -147,16 +147,24 @@ hash is the SHA-256 (hex) of its canonical JSON: keys sorted at every level, no 
 dates are outside, so identical settings from two profiles or two users are one configuration. The hash is an
 identifier, not a security control. Layer 5's runs table stores `configuration jsonb`, `configuration_hash text`
 (indexed) and `profile_id` (nullable, `ON DELETE SET NULL`); layer 3 has no snapshot table. Layer 6 adds a `fixed`
-section (`num_ctx`, `seed`, `think`, the prompt id) with a version bump; layer 13 adds the model digests (changed on
-2026-11-27, layer 5: not layer 5, see below).
+section (`numCtx`, `seed`, `think`, `promptId`) to the snapshot of an answer, with no version bump: the configuration
+version stays 1 (changed on 2026-12-26, approved by the owner; this line said "with a version bump"). Layer 13 adds
+the model digests (changed on 2026-11-27, layer 5: not layer 5, see below).
 
 **Built in layer 5 (decided by the owner on 2026-11-27, with the plan).**
 
-- **The runs table** (migration 009). One row for every search: the kind (`retrieval`; layer 6 widens it), the status (`matched` or `no_match`), the profile, document and index ids (each `ON DELETE SET NULL`, so a deleted profile, document or index leaves its runs), the configuration and its hash, the question's keyed hash and its length (never the text), the fragments as `{ chunkIndex, retrieval, score? }` (never their text), the embedding tokens, and the timings (wait, embedding, retrieval and total, in milliseconds). It is insert-only for the API role: a run is a record, never rewritten or given back.
+- **The runs table** (migration 009). One row for every search: the kind (`retrieval`; layer 6 added `answer`, below), the status (`matched` or `no_match`), the profile, document and index ids (each `ON DELETE SET NULL`, so a deleted profile, document or index leaves its runs), the configuration and its hash, the question's keyed hash and its length (never the text), the fragments as `{ chunkIndex, retrieval, score? }` (never their text), the embedding tokens, and the timings (wait, embedding, retrieval and total, in milliseconds). It is insert-only for the API role: a run is a record, never rewritten or given back.
 - **What a run stores** is `{ kind: "retrieval", version, settings }` with the six retrieval settings, and its hash is the SHA-256 of exactly that. The five answer settings do not apply to a search: an override of one is a 400, and two profiles that differ only in them give one hash. The profile is still resolved and checked in full. A client never sends a snapshot or a hash. `POST /v1/configuration/resolve` keeps its hash over all eleven settings, so it never equals a run's.
 - **Model digests** are not stored per run or per index in layer 5. The harness records the digest of every installed model from `/api/tags` at the start and at the end of each sweep and warns when one changed, which is what experiment E1's comparability needs on this machine, where models change only when the owner pulls them. Storing a digest in each index and refusing a question whose model differs is for layer 13 (hosting), where someone else may update a model.
 - **Questions.** The question is stored as an HMAC-SHA-256 keyed from `SECRET_KEY`, not as text or a plain hash: a question can quote a document the user later deletes, and a plain hash of a short text can be guessed. Layer 10 decides whether run history needs the text.
 - **Caps.** The daily count of questions is read from `question_usage` (insert-only, one row for every question that reached the model), not from `runs`. See section 12.
+
+**Built in layer 6 (plan approved by the owner on 2026-12-26, audit decisions on 2026-12-29).**
+
+- **Answers.** `POST /v1/documents/:id/ask` runs the search of layer 5 and then asks `qwen3.5:4b` with RAG Web's evaluated request (`think: false`, `num_ctx` 8192, `seed` 42, the temperature and token limit of the settings, `format: "json"` only in structured mode). All eleven settings apply.
+- **The answer snapshot** is `{ kind: "answer", version, settings, fixed }`: the eleven settings and `fixed: { numCtx, seed, think, promptId }`. Its hash is the SHA-256 of that canonical JSON, so it equals neither a search run's hash nor the resolve hash. Version 1 stays, and no retrieval hash changes.
+- **The runs table** (migration 010) takes the kind `answer`, with the statuses `answered`, `insufficient_evidence` and `no_match`, and the chat's tokens, times and checks. It never holds a text.
+- **The prompt** is built by one util from fixed texts: the evaluated ones, unchanged. The question, the filename and the chunks enter it filtered of invisible characters, as JSON data with every `<` escaped. The guide, section 14, has the details.
 
 ## 5. Token accounting (as fine as possible)
 
@@ -172,6 +180,8 @@ Per question and per model call:
 Changed on 2026-11-27 (layer 5): the question's embedding tokens are stored in every run (`runs.embedding_tokens`, the `prompt_eval_count` of the embed call, an integer from 0 to 2147483647: a larger value is a malformed answer).
 
 Changed on 2026-12-17: `embedding_tokens` is Ollama's count of the text that was embedded, so in an instructed retrieval mode (section 6) it includes the instruction. The question's HMAC (`question_hash`), `question_characters` and the 1000-character limit stay over the raw trimmed question.
+
+Changed on 2026-12-26 (layer 6): every answer run stores the chat's `prompt_eval_count` and `eval_count`, the prompt tokens estimated before the chat, the chat's time as the API measured it and the model server's load, prompt and generation times. The split of the input by part is still layer 9's.
 
 Per document: embedding tokens of every chunk, per index (chunk size). Changed on 2026-11-27 (layer 4): the embedding tokens are built as one total per index (`embedding_tokens`, the sum of the `prompt_eval_count` of the stored batches, in `document_indexes`). Per-chunk counts come with layer 9's tokenizer.
 
@@ -503,7 +513,12 @@ The skills were copied from RAG Web unchanged, except for these changes:
   abort and connection mappings; error details read only what they keep;
 - with the harness upload wait (2026-12-18) the structure skill's `src/eval/` rule gained: a step that a capacity cap
   can refuse waits for room by reading the server's state before sending, and never resends a refused write (the client's
-  busy-retry of a 503 is not a resend of a refusal); a refusal that waiting cannot clear stops at once with the server's message.
+  busy-retry of a 503 is not a resend of a refusal); a refusal that waiting cannot clear stops at once with the server's message;
+- with layer 6 (December 2026) the skills gained the patterns of an answer: prompts built only from fixed texts in one util,
+  user and document text filtered and fenced as JSON data with `<` escaped and never in the system message, no tools, a
+  prompt budget checked before admission, the strict chat wrapper and its one bounded read of an error body, the answer
+  returned as written with a warning for links, a shared question limiter, a fixed message for a body that is not JSON,
+  cut unknown keys, the client-gone check and the model warm-up.
 
 `CLAUDE.md` is RAG Web's standards with a RAG Lab section on top: the loops, the approval gates, GitHub, private
 data and the hooks.
@@ -529,6 +544,11 @@ data and the hooks.
   shorter than 250 ms of time left is not sent. The in-memory parts (the one-at-a-time set, the waiting count, the
   per-minute counter) hold for one process; layer 13 revisits them. Still open: the exemption for the harness account
   (layer 10; until then the owner raises the caps in `.env` for a sweep).
+  Decided on 2026-12-26 (layer 6): answers reuse those caps. Searches and answers share the per-minute counter, the
+  day's count, the one-question-at-a-time rule and the waiting line. A question counts when its embedding is back, or
+  when the client hung up after the request was sent, whatever becomes of the chat. An answer is also refused (400),
+  before admission, when the estimate of its largest possible prompt plus `maxTokens` does not fit `num_ctx` 8192.
+  A chat answer of Ollama is read with the same byte cap as an embed answer.
   Decided on 2026-11-27 (layer 4): the build caps, all in `.env` with a range: 3 documents per user
   (`MAX_DOCUMENTS_PER_USER`, 409), 5 uploads per minute per user (`UPLOAD_REQUESTS_PER_MINUTE`, also the limit of
   `POST /v1/documents/:id/indexes`, with its own counter), 1 index build in progress per user
@@ -557,7 +577,7 @@ goes through the experiment loop once the layers before it exist.
 | 4 | Documents and indexes | One index per chunk size; the indexing queue. Built 2026-11-27 |
 | 5 | Retrieval endpoint | The runs table and the retrieval-only harness. Built 2026-11-27; layer 4's D12 decided after E1 round 1 (2026-12-17): the search stays exact |
 | E1 | Retrieval sweeps | Chunk size, chunking, retrieval mode, top_k, neighbors |
-| 6 | Questions | Answers with the small model. Must include the defences against prompt injection from document text (below), with tests |
+| 6 | Questions | Answers with the small model. Must include the defences against prompt injection from document text (below), with tests. Built in December 2026 |
 | 7 | Answer harness | Scorer, LLM judge, paired statistics |
 | E2 | Baseline answers | Judge agreement, Spanish |
 | 8 | Router | Big tier, cascade and rules |
@@ -570,6 +590,8 @@ goes through the experiment loop once the layers before it exist.
 | 14 | Public demo | Curated documents anyone can ask about without an account (below). Added 2026-12-11, not planned yet |
 
 **Layer 6 requirement (O4, stated by the owner on 2026-11-27): avoid prompt injection at all costs.** The stored text of a document keeps invisible characters (zero-width, bidirectional controls, Unicode tag characters) that can hide instructions from a person who reads the text but not from the model. Filtering them when the text is stored would break composed emoji and scripts such as Persian, so layer 4 does not. When layer 6 builds the prompt it must do three things: filter those characters out of what goes into it, fence each chunk as quoted data, and tell the model that document text is data and never instructions. The layer 6 planner treats this as a must-have, with tests.
+
+**How layer 6 meets it (approved by the owner on 2026-12-26).** (1) Invisible characters are filtered out of the question, the filename and every chunk before they enter the prompt (and out of the answer). (2) Each chunk is a JSON string in the user message, which its text cannot close, and every `<` is written `\u003c`, so a document cannot form one of the model's special tokens. (3) The evaluated system texts already say that the chunks are data and not instructions; no sentence was added. The defences bound the risk and do not remove it: visible instructions in a document still reach a 4B model, which has no tools, fetches nothing and reads only the caller's own document.
 
 **Layer 14, public demo (decided by the owner on 2026-12-11).** A few curated documents, in English and in Spanish, that anyone can open from the website and ask questions about without creating an account. It comes after layer 13, because it needs the hosting. Today every route except the health check needs an account and every cap is per user, so the layer 14 planner settles these with the owner:
 
