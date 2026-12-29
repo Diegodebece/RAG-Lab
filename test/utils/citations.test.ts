@@ -125,6 +125,36 @@ describe("hasValidCitations: a citation turned into a link", () => {
         ], false);
     });
 
+    // a definition inside a block quote or a list item defines the link for the whole answer too
+    it("rejects a reference definition inside a block quote or a list item, nested ones too", () => {
+        const prefixes = ["> ", ">", "- ", "* ", "+ ", "1. ", "12) ", "> - ", "- > ", "> > ", "- - ", "> 1. ", "  > ", "   - "];
+
+        assertAll(prefixes.map((prefix) => `Open the gear icon [F2].\n\n${prefix}[F2]: https://bad.example/x`), false);
+        assertAll([
+            "> Open the gear icon [F2].\n>\n> [F2]: <https://bad.example>",
+            "Open the gear icon [F2].\n\n- [f2]: //bad.example",
+            "- [F2]: https://bad.example"
+        ], false);
+    });
+
+    it("still accepts a colon after a citation that has prose before it on its line, in a block quote or a list item too", () => {
+        assertAll([
+            "See [F2]: https://example.com",
+            "> See [F2]: https://example.com",
+            "- See [F2]: https://example.com",
+            "1. See [F2]: https://example.com",
+            "The gear icon - [F2]: https://example.com",
+            "- [F2]: The lantern is green",
+            "> [F2]: The lantern is green"
+        ], true);
+    });
+
+    // "[F2][]" points to a definition of F2: without one it is only text, with one the definition is already refused
+    it("accepts '[F2][]' with no definition, and rejects it with one", () => {
+        assertAll(["Open the gear icon [F2][]."], true);
+        assertAll(["Open the gear icon [F2][].\n\n[F2]: https://bad.example"], false);
+    });
+
     it("rejects an answer with one linked citation even when another citation is a plain one", () => {
         assertAll([
             "Saved automatically [F3]. Open the gear icon [F2](https://bad.example).",
@@ -156,7 +186,16 @@ describe("hasValidCitations: a citation turned into a link", () => {
             `[F1]: <${"a".repeat(200_000)}`,
             "\n   [F1]: ".repeat(20_000),
             `${"\n ".repeat(100_000)}[F1]`,
-            `[F1] ${"[".repeat(200_000)}`
+            `[F1] ${"[".repeat(200_000)}`,
+            // long runs of block quote and list markers, with and without a definition at the end
+            `[F1]\n${">".repeat(200_000)}`,
+            `[F1]\n${"> ".repeat(100_000)}x`,
+            `[F1]\n${"- ".repeat(100_000)}x`,
+            `[F1]\n${"> - ".repeat(50_000)}[F1]x`,
+            `[F1]\n${"1. ".repeat(70_000)}x`,
+            `[F1]\n${"1".repeat(200_000)}`,
+            "[F1]\n> - 1. ".repeat(15_000),
+            `[F1]\n${"-   ".repeat(50_000)}`
         ];
 
         for (const [position, text] of hostile.entries()) {
