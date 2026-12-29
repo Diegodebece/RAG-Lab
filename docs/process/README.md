@@ -17,7 +17,7 @@ The orchestrator writes the reports; the docs-keeper does not, because they meas
 - **Each call counts once.** Claude Code writes one row per content block of an answer, and some transcripts are copied into a second session (side questions, resumed sessions); calls are deduplicated by message id.
 - **Agent type:** from the agent's meta file, else from the agent's rows, else from the `Agent` call in the parent transcript.
 - **Loop:** a loop runs from `begin <branch>` to the merge of its branch. An agent belongs to the loop its first call fell in. The session that ran `begin` belongs to that loop. When two loops were open at once, the worktree the call ran in decides; otherwise the call is reported as ambiguous and is resolved by hand in `overrides.json`. Nothing is forced into a loop. The loops before the script existed were attributed by hand, from the orchestrator's tool calls and the merge commits.
-- **API-equivalent cost:** in US dollars (USD), what the same tokens would cost on the Claude API, at the prices in `.claude/metrics/prices.json` (taken from the `claude-api` skill, prices of 2026-11-03). A subscription plan bills differently, so this is a measure for comparing loops, not a bill. Thinking tokens are part of the output and are not charged twice. A call the table cannot price (an unknown model, a rate that is missing, web searches) is never guessed: the report says the cost is incomplete and why.
+- **API-equivalent cost:** in US dollars (USD), what the same tokens would cost on the Claude API, at the prices in `.claude/metrics/prices.json` (taken from the pricing page of the Claude API docs, prices of 2026-12-29). A subscription plan bills differently, so this is a measure for comparing loops, not a bill. Thinking tokens are part of the output and are not charged twice. A call the table cannot price (an unknown model, a rate that is missing, web searches) is never guessed: the report says the cost is incomplete and why.
 - **Claude Code's own estimate:** Claude Code writes a running cost estimate into each session's transcript. The report compares it with its own figure for sessions that lie entirely inside the loop. The estimate can be older than the transcript's last call, and calls Claude Code makes for itself may appear in one and not the other, so a gap is reported, not corrected.
 - **Extra rounds** are launches of a role after its first in the same loop (for example the test-writer and the implementer after the audit).
 
@@ -43,7 +43,8 @@ The per-call records (`calls.jsonl`) and gzip copies of the transcripts are kept
 | #12 `feature/e1-retrieval-sweeps` | 2026-12-12 05:17 | 117 | 121,426 | 16,066,458 | USD 8.48 | 72 % |
 | #14 `feature/e1-decisions` | 2026-12-18 00:53 | 38 | 21,919 | 8,105,835 | USD 2.91 | 100 % |
 | #13 `feature/e1-query-instruction` | 2026-12-18 01:00 | 369 | 274,901 | 39,315,500 | USD 14.98 | 21 % |
-| `feature/e1-round2-sweeps` | 2026-12-18 02:18 | 141 | 112,779 | 32,046,002 | USD 13.34 | 87 % |
+| `feature/e1-round2-sweeps` | 2026-12-18 02:18 | 160 | 122,605 | 33,883,436 | USD 14.63 | 88 % |
 | #15 `feature/ollama-body-cap` | 2026-12-18 03:16 | 307 | 298,321 | 26,967,913 | USD 14.10 | 35 % |
-| `feature/harness-upload-409` | 2026-12-18 17:16 | 245 | 221,380 | 23,853,814 | USD 13.47 | 38 % |
+| #16 `feature/harness-upload-409` | 2026-12-18 17:16 | 249 | 223,933 | 25,117,026 | USD 13.80 | 39 % |
+| `feature/questions` | 2026-12-19 05:05 | 317 | 862,517 | 59,905,267 | USD 39.77 | 24 % |
 <!-- usage-summary:end -->

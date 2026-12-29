@@ -620,7 +620,7 @@ token accounting (section 5).
   `overrides.json`. Nothing is forced. Layer 1, pull requests #1 and #2 and the setup committed straight to `main`
   were attributed by hand from the orchestrator's tool calls and the merge commits (the owner confirmed the windows).
 - **Cost:** "API-equivalent cost", what the tokens would cost on the Claude API, from `.claude/metrics/prices.json`
-  (taken from the `claude-api` skill, prices of 2026-11-03). A subscription plan bills differently, so it is a
+  (taken from the pricing page of the Claude API docs, prices of 2026-12-29). A subscription plan bills differently, so it is a
   measure for comparing loops, not a bill. Thinking tokens are inside the output and are not charged twice. A price
   that cannot be computed is never guessed; the report says it is incomplete. Claude Code's own running estimate is
   shown for comparison only.
