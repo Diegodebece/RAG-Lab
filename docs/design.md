@@ -208,7 +208,7 @@ Known facts:
   "Given a question about a document, retrieve the passages of the document that answer the question", and for a web
   search, "Given a web search query, retrieve relevant passages that answer the query" (the card's own example). The
   documents are not re-indexed and get no prefix.
-- RAG Web's chunker collapses all whitespace, so paragraph boundaries are lost. Layer 4 keeps RAG Web's `chunkText` as it is (whole words, whitespace collapsed, no overlap), so no evaluated value changed, but the stored document text keeps its line breaks (cleaned to NFC and `\n`), so E1 can build paragraph- and sentence-aware indexes from it later without uploading again. Chunk offsets and a `chunker` column for such indexes are for E1.
+- RAG Web's chunker collapses all whitespace, so paragraph boundaries are lost. Layer 4 keeps RAG Web's `chunkText` as it is (whole words, whitespace collapsed, no overlap), so no evaluated value changed, but the stored document text keeps its line breaks (cleaned to NFC and `\n`; since 2026-12-29, the owner's decision, a vertical tab, form feed or next line that was all that separated two words becomes a line feed, and documents already stored are left alone), so E1 can build paragraph- and sentence-aware indexes from it later without uploading again. Chunk offsets and a `chunker` column for such indexes are for E1.
 
 To measure, retrieval first (cheap, embeddings only), then full answers on the best candidates:
 
