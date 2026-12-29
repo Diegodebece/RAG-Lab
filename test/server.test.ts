@@ -11,7 +11,7 @@ import path from "node:path";
 import jwt from "jsonwebtoken";
 import { cleanChildEnvironment } from "./childEnvironment.js";
 import { SECRET_KEY_PLACEHOLDER } from "./config/placeholder.js";
-import { embeddings, fakeTokenCount, modelList, startFakeOllama } from "./doubles/fakeOllama.js";
+import { chat, dropConnection, embeddings, fakeTokenCount, holdRequest, modelList, startFakeOllama, waitForRequests } from "./doubles/fakeOllama.js";
 import { startPausableProxy, urlThroughProxy } from "./doubles/pausableProxy.js";
 import type { PausableProxy } from "./doubles/pausableProxy.js";
 import { chunkTexts, readChunks, readIndex, seedDocumentWithIndex, seedUser, waitFor } from "./documentsFixtures.js";
@@ -74,7 +74,8 @@ const getFreePort = (): Promise<number> => new Promise((resolve, reject) => {
     });
 });
 
-const startServer = async (overrides: Record<string, string | undefined> = {}): Promise<RunningServer> => {
+// with shutdownOverIpc, the server can be asked to shut down as on SIGTERM (server.child.send("shutdown")), on Windows too
+const startServer = async (overrides: Record<string, string | undefined> = {}, { shutdownOverIpc = false } = {}): Promise<RunningServer> => {
     const port = await getFreePort();
     // starts from the test defaults, not from whatever the test process's environment holds
     const env = cleanChildEnvironment({
@@ -85,11 +86,14 @@ const startServer = async (overrides: Record<string, string | undefined> = {}): 
         ...overrides
     });
 
-    const child = spawn(process.execPath, ["--import", "tsx", "src/server.ts"], { cwd: ROOT, env, stdio: ["ignore", "pipe", "pipe"] });
+    const preload = shutdownOverIpc ? ["--import", "./test/doubles/shutdownOnMessage.ts"] : [];
+    const child = spawn(process.execPath, ["--import", "tsx", ...preload, "src/server.ts"], {
+        cwd: ROOT, env, stdio: shutdownOverIpc ? ["ignore", "pipe", "pipe", "ipc"] : ["ignore", "pipe", "pipe"]
+    });
     let stdout = "";
     let stderr = "";
-    child.stdout.on("data", (chunk: Buffer) => { stdout += chunk.toString(); });
-    child.stderr.on("data", (chunk: Buffer) => { stderr += chunk.toString(); });
+    child.stdout?.on("data", (chunk: Buffer) => { stdout += chunk.toString(); });
+    child.stderr?.on("data", (chunk: Buffer) => { stderr += chunk.toString(); });
 
     const exited = new Promise<number | null>((resolve) => {
         child.on("exit", (code) => resolve(code));
@@ -381,6 +385,197 @@ describe("server startup: configuration data", () => {
     });
 });
 
+// The chunks of an index the server sent to be embedded are the expected ones, in order. Beyond them it sends at most one other
+// text, the tiny one of the warm-up (layer 6).
+const assertOnlySent = (fake: Awaited<ReturnType<typeof startFakeOllama>>, expected: string[], chunks: string[], message: string): void => {
+    const inputs = fake.requests.filter((request) => request.path === "/api/embed").flatMap((request) => (request.body as { input: string[] }).input);
+
+    assert.deepEqual(inputs.filter((text) => chunks.includes(text)), expected, message);
+    assert.ok(inputs.filter((text) => !chunks.includes(text)).length <= 1, `beyond the chunks only the warm-up's one text: ${JSON.stringify(inputs)}`);
+};
+
+// The warm-up (layer 6, decision D8): after the startup checks the server loads the answer model with an empty chat and the
+// embedding model with a tiny embed, in the background and through the model's turn, so the first question does not wait for a load.
+// It never keeps the API from serving, a failure of it is logged by name and code only, and a shutdown stops it.
+describe("server startup: the warm-up of the models", () => {
+    const fakes: Awaited<ReturnType<typeof startFakeOllama>>[] = [];
+
+    afterEach(async () => {
+        await Promise.all(fakes.splice(0).map((fake) => fake.close()));
+    });
+
+    const startModelServer = async () => {
+        const fake = await startFakeOllama();
+        fakes.push(fake);
+        fake.respond("/api/chat", chat());
+        fake.respond("/api/embed", embeddings());
+        fake.respond("/api/tags", modelList(["qwen3-embedding:0.6b", "qwen3.5:4b"]));
+
+        return fake;
+    };
+
+    const freshDatabase = async () => {
+        const { resetTestDatabase } = await loadDatabase();
+        await resetTestDatabase();
+    };
+
+    const within = async <T>(milliseconds: number, what: string, promise: Promise<T>): Promise<T> => {
+        const result = await Promise.race([promise, sleep(milliseconds).then(() => "timeout" as const)]);
+
+        assert.notEqual(result, "timeout", `${what} did not happen within ${milliseconds} ms`);
+        return result as T;
+    };
+
+    // the load is held: the model server takes the chat and never answers it
+    const holdTheLoad = (fake: Awaited<ReturnType<typeof startFakeOllama>>) => {
+        const held = holdRequest();
+        fake.respond("/api/chat", held.handler);
+
+        return held;
+    };
+
+    // uploads a short invented document through the running server, which queues its index and wakes the worker
+    const uploadDocument = async (server: RunningServer): Promise<string> => {
+        const userId = await seedUser("ana@example.com");
+        const token = jwt.sign({ sub: userId, ver: 0, iss: "rag-lab", aud: "rag-lab-api" }, VALID_SECRET, { algorithm: "HS256", expiresIn: "1h" });
+        const response = await fetch(`http://127.0.0.1:${server.port}/v1/documents`, {
+            method: "POST",
+            headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+            body: JSON.stringify({ filename: "notes.txt", text: "An invented note about a lighthouse." }),
+            signal: AbortSignal.timeout(8000)
+        });
+        const body = await response.json() as { data: { id: string } };
+
+        assert.equal(response.status, 202, JSON.stringify(body));
+        return body.data.id;
+    };
+
+    const sentTheNote = (fake: Awaited<ReturnType<typeof startFakeOllama>>): boolean =>
+        fake.requests.some((request) => request.path === "/api/embed" && (request.body as { input: string[] }).input.some((text) => text.includes("lighthouse")));
+
+    it("sends an empty /api/chat with the answer model and the fixed values of an answer, and a tiny embed", { timeout: 40_000 }, async () => {
+        await freshDatabase();
+        const fake = await startModelServer();
+        const server = await startServer({ OLLAMA_BASE_URL: fake.url });
+
+        await waitForOutput(server, "Server running");
+        await waitForRequests(fake, "/api/chat", 1);
+        await waitForRequests(fake, "/api/embed", 1);
+
+        const load = fake.requests.find((request) => request.path === "/api/chat")?.body as { model: string; messages: unknown[]; think: boolean; stream: boolean; options: Record<string, number> };
+        assert.deepEqual([load.model, load.messages, load.stream, load.think], ["qwen3.5:4b", [], false, false]);
+        assert.deepEqual([load.options.seed, load.options.num_ctx], [42, 8192]);
+        const embed = fake.requests.find((request) => request.path === "/api/embed")?.body as { model: string; input: string[] };
+        assert.equal(embed.model, "qwen3-embedding:0.6b");
+        assert.equal(embed.input.length, 1);
+        assert.ok(embed.input[0].length <= 100, "a tiny text");
+    });
+
+    it("sends nothing to the model server when the startup checks refuse to start", { timeout: 40_000 }, async () => {
+        const { resetTestDatabase, ownerPool } = await loadDatabase();
+        await resetTestDatabase();
+        await ownerPool.query("DELETE FROM default_profile");
+
+        try {
+            const fake = await startModelServer();
+            const server = await startServer({ OLLAMA_BASE_URL: fake.url });
+
+            assert.equal(await waitForExit(server), 1);
+            assert.deepEqual(fake.requests, []);
+        } finally {
+            await resetTestDatabase();
+        }
+    });
+
+    it("answers the health check while the load is held: the warm-up does not keep the API from serving", { timeout: 40_000 }, async () => {
+        await freshDatabase();
+        const fake = await startModelServer();
+        const held = holdTheLoad(fake);
+        const server = await startServer({ OLLAMA_BASE_URL: fake.url });
+
+        await within(15_000, "the load reaching the model server", held.arrived);
+        await waitForOutput(server, "Server running");
+
+        const health = await getHealth(server);
+        assert.equal(health.status, 200);
+        assert.equal(health.body.data.database, "up");
+    });
+
+    it("takes the model's turn: a build queued while the load is in flight is sent only after the load ends", { timeout: 60_000 }, async () => {
+        await freshDatabase();
+        const fake = await startModelServer();
+        let release: () => void = () => {};
+        const gate = new Promise<void>((resolve) => {
+            release = resolve;
+        });
+        let arrived: () => void = () => {};
+        const loading = new Promise<void>((resolve) => {
+            arrived = resolve;
+        });
+        fake.respond("/api/chat", chat({ beforeAnswer: () => { arrived(); return gate; } }));
+        const server = await startServer({ OLLAMA_BASE_URL: fake.url });
+
+        try {
+            await within(15_000, "the load reaching the model server", loading);
+            await waitForOutput(server, "Server running");
+            await uploadDocument(server);
+            await sleep(1500);
+
+            assert.equal(sentTheNote(fake), false, "the batch waits for the turn the load holds");
+
+            release();
+            await waitFor("the batch to be sent after the load", async () => (sentTheNote(fake) ? true : undefined), 15_000);
+        } finally {
+            release();
+        }
+    });
+
+    it("logs a failed warm-up by name and code only, and keeps running", { timeout: 40_000 }, async () => {
+        await freshDatabase();
+        const fake = await startModelServer();
+        fake.respond("/api/chat", dropConnection);
+        fake.respond("/api/embed", dropConnection);
+        const server = await startServer({ OLLAMA_BASE_URL: fake.url });
+
+        await waitForOutput(server, "Server running");
+        await waitFor("the failure to be logged", async () => (allOutput(server).includes("ModelUnavailableError") ? true : undefined), 15_000);
+
+        assert.ok(!allOutput(server).includes("The model server is not available"), `the message of the error is logged: ${allOutput(server)}`);
+        assert.equal((await getHealth(server)).status, 200);
+        assert.equal(server.child.exitCode, null, "the server keeps running");
+    });
+
+    // shows that the message the next test sends runs the server's own shutdown; it needs no database
+    it("control: the shutdown message stops a running server, which exits with code 0", { timeout: 40_000 }, async () => {
+        const server = await startServer({ DATABASE_URL: UNREACHABLE_DATABASE_URL }, { shutdownOverIpc: true });
+
+        await waitForOutput(server, "Server running");
+        server.child.send("shutdown");
+
+        assert.equal(await waitForExit(server, 10_000), 0);
+        assert.match(server.output().stdout, /Server stopped/);
+    });
+
+    it("stops the warm-up at shutdown: a server closed while the load is held, with a build waiting for the turn, exits at once with code 0", { timeout: 60_000 }, async () => {
+        await freshDatabase();
+        const fake = await startModelServer();
+        const held = holdTheLoad(fake);
+        const server = await startServer({ OLLAMA_BASE_URL: fake.url }, { shutdownOverIpc: true });
+
+        await within(15_000, "the load reaching the model server", held.arrived);
+        await waitForOutput(server, "Server running");
+        await uploadDocument(server);
+
+        const startedAt = Date.now();
+        server.child.send("shutdown");
+
+        assert.equal(await waitForExit(server, 10_000), 0);
+        assert.ok(Date.now() - startedAt < 4000, `it took ${Date.now() - startedAt} ms: the warm-up was not stopped`);
+        assert.match(server.output().stdout, /Server stopped/);
+        await within(5000, "the load to be closed", held.closed);
+    });
+});
+
 // Indexing (layer 4): a build that was running when the API stopped is queued again when it starts, keeps its stored
 // vectors, and is finished by the worker, which only starts once the database has passed the check. The model server
 // is a double in this process, and the server under test is pointed at it.
@@ -418,11 +613,7 @@ describe("server startup: indexing", () => {
 
         assert.equal(row.embeddedCount, 12);
         assert.equal(row.embeddingTokens, 20 + index.chunks.slice(4).reduce((sum, text) => sum + fakeTokenCount(text), 0), "the tokens it had plus those of the batch sent now");
-        assert.deepEqual(
-            fake.requests.filter((request) => request.path === "/api/embed").flatMap((request) => (request.body as { input: string[] }).input),
-            index.chunks.slice(4),
-            "only the chunks without a vector were sent"
-        );
+        assertOnlySent(fake, index.chunks.slice(4), index.chunks, "only the chunks without a vector were sent");
         assert.ok((await readChunks(index.id)).every((chunk) => chunk.vector !== null));
         assert.equal(server.child.exitCode, null, "the server keeps running");
     });
@@ -853,11 +1044,7 @@ describe("server startup: a database that cannot be reached at first and comes b
                 return current?.status === "ready" ? current : undefined;
             }, 40_000);
             assert.equal(row.embeddedCount, 12);
-            assert.deepEqual(
-                fake.requests.filter((request) => request.path === "/api/embed").flatMap((request) => (request.body as { input: string[] }).input),
-                index.chunks.slice(4),
-                "the vectors it had were kept"
-            );
+            assertOnlySent(fake, index.chunks.slice(4), index.chunks, "the vectors it had were kept");
         } finally {
             await fake.close();
         }
