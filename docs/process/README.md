@@ -43,8 +43,9 @@ The per-call records (`calls.jsonl`) and gzip copies of the transcripts are kept
 | #12 `feature/e1-retrieval-sweeps` | 2026-12-12 05:17 | 117 | 121,426 | 16,066,458 | USD 8.48 | 72 % |
 | #14 `feature/e1-decisions` | 2026-12-18 00:53 | 38 | 21,919 | 8,105,835 | USD 2.91 | 100 % |
 | #13 `feature/e1-query-instruction` | 2026-12-18 01:00 | 369 | 274,901 | 39,315,500 | USD 14.98 | 21 % |
-| `feature/e1-round2-sweeps` | 2026-12-18 02:18 | 160 | 122,605 | 33,883,436 | USD 14.63 | 88 % |
+| `feature/e1-round2-sweeps` | 2026-12-18 02:18 | 170 | 127,163 | 35,200,066 | USD 15.53 | 89 % |
 | #15 `feature/ollama-body-cap` | 2026-12-18 03:16 | 307 | 298,321 | 26,967,913 | USD 14.10 | 35 % |
 | #16 `feature/harness-upload-409` | 2026-12-18 17:16 | 249 | 223,933 | 25,117,026 | USD 13.80 | 39 % |
-| `feature/questions` | 2026-12-19 05:05 | 317 | 862,517 | 59,905,267 | USD 39.77 | 24 % |
+| #17 `feature/questions` | 2026-12-19 05:05 | 325 | 868,491 | 61,072,966 | USD 40.24 | 25 % |
+| `feature/sanitize-whitespace` | 2026-12-29 21:13 | 97 | 153,029 | 9,319,175 | USD 8.20 | 35 % |
 <!-- usage-summary:end -->
