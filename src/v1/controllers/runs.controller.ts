@@ -6,7 +6,8 @@ import type { AskDocumentInput, SearchDocumentInput } from "../validators/runs.v
 // A question runs within the request, waiting for its turn with the model. If the client disconnects before the response is
 // sent, the signal takes the question out of the line, or stops the model's work. A client that is already gone when the
 // controller starts (it hung up while the request waited in the middleware before it) never raises a "close" event again, so
-// the signal is aborted at once when the request is destroyed or the response closed.
+// the signal is aborted at once when the response is closed or the connection is gone. req.destroyed does not say that: Node
+// destroys the request stream once a compressed body has been read to its end, with the client still there.
 const toCancelSignal = (req: Request<{ id: string }>, res: Response): AbortSignal => {
     const cancelled = new AbortController();
     res.on("close", () => {
