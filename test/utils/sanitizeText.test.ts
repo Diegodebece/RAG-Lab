@@ -35,6 +35,10 @@ const NEXT_TO_WHITESPACE: [name: string, input: string, cleaned: string][] = [
     ["U+000C, space", "one\u000C two", "one two"],
     ["tab, U+000B", "one\t\u000Btwo", "one\ttwo"],
     ["no-break space, U+0085", "one\u00A0\u0085two", "one\u00A0two"],
+    ["line separator U+2028, U+000C", "one\u2028\u000Ctwo", "one\u2028two"],
+    ["U+000B, line separator U+2028", "one\u000B\u2028two", "one\u2028two"],
+    ["ideographic space U+3000, U+0085", "one\u3000\u0085two", "one\u3000two"],
+    ["U+000C, ideographic space U+3000", "one\u000C\u3000two", "one\u3000two"],
 ];
 
 // JavaScript's \s matches U+000B and U+000C but not U+0085, so each order of a mixed run is a case of its own
@@ -57,6 +61,18 @@ describe("sanitizeText", () => {
     it("removes control characters, including the null byte PostgreSQL rejects", () => {
         assert.equal(sanitizeText("a\u0000b\u0007c\u001Bd\u007Fe\u0086f"), "abcdef");
         assert.equal(sanitizeText("a\u001Cb\u001Dc\u001Ed\u001Fe"), "abcde");
+    });
+
+    it("deletes every other C0 and C1 control between two letters without a trace", () => {
+        // all of them but tab, line feed, carriage return and the three that can separate words
+        const ranges: [first: number, last: number][] = [[0x0000, 0x0008], [0x000e, 0x001f], [0x007f, 0x0084], [0x0086, 0x009f]];
+
+        for (const [first, last] of ranges) {
+            for (let code = first; code <= last; code++) {
+                const name = `U+${code.toString(16).toUpperCase().padStart(4, "0")}`;
+                assert.equal(sanitizeText(`a${String.fromCodePoint(code)}b`), "ab", name);
+            }
+        }
     });
 
     // one test for each case, so that a failure does not hide the cases after it
@@ -120,6 +136,20 @@ describe("sanitizeText", () => {
         for (const character of ["\u000B", "\u000C", "\u0085"]) {
             const name = `U+${character.charCodeAt(0).toString(16).toUpperCase().padStart(4, "0")} at both ends`;
             assert.equal(sanitizeText(`${character}hello${character}`), "hello", name);
+        }
+    });
+
+    // a pattern that tries again from every position of such a run takes time that grows with the square of its length
+    it("cleans a long run of U+000C or U+0085 before a space quickly", () => {
+        for (const [name, character] of [["U+000C", "\u000C"], ["U+0085", "\u0085"]] as const) {
+            const text = `one${character.repeat(40_000)} two`;
+            const started = performance.now();
+
+            const cleaned = sanitizeText(text);
+
+            const elapsed = performance.now() - started;
+            assert.ok(elapsed < 1000, `${name}: it took ${elapsed} ms`);
+            assert.equal(cleaned, "one two", name);
         }
     });
 });
