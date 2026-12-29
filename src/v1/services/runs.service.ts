@@ -10,6 +10,7 @@ import type { Fragment, RetrievalRun, RunKind, RunStatus, RunTimings } from "../
 import { buildAnswerMessages, INSUFFICIENT_EVIDENCE_ANSWERS } from "../utils/answerPrompt.util.js";
 import { decideAnswerStatus } from "../utils/answerStatus.util.js";
 import { AppError } from "../utils/appError.util.js";
+import { hasLinksOrMarkup } from "../utils/answerMarkup.util.js";
 import { extractCitationIds, hasValidCitations } from "../utils/citations.util.js";
 import { hashSnapshotText, toAnswerSnapshot, toCanonicalJson, toRetrievalSnapshot } from "../utils/configurationSnapshot.util.js";
 import { isForeignKeyViolation } from "../utils/dbErrors.util.js";
@@ -457,7 +458,8 @@ export const askDocumentService = async (userId: string, documentId: string, inp
     const worstCase = estimateWorstCasePromptTokens(prompt, { ...textRatio, chunks }, settings);
 
     if (!fitsContext(worstCase, settings.maxTokens)) {
-        throw new AppError(400, `The configuration does not fit the model's context of ${ANSWER_NUM_CTX} tokens: the prompt may take ${worstCase} and maxTokens is ${settings.maxTokens}. Lower topK, neighborWindow, chunkSize or maxTokens`);
+        // the filename goes with every fragment, so a long one takes room too
+        throw new AppError(400, `The configuration does not fit the model's context of ${ANSWER_NUM_CTX} tokens: the prompt may take ${worstCase} and maxTokens is ${settings.maxTokens}. Lower topK, neighborWindow, chunkSize or maxTokens, or upload the document with a shorter filename`);
     }
 
     const questionHash = hashQuestion(input.question);
@@ -575,6 +577,8 @@ export const askDocumentService = async (userId: string, documentId: string, inp
             status: reading.status,
             answer: reading.answer,
             answerHiddenCharacters: reading.hiddenCharacters,
+            answerHasLinks: hasLinksOrMarkup(reading.answer),
+            filteredCharacters: chat?.filteredCharacters ?? null,
             citations: reading.citations,
             citationsValid: reading.citationsValid,
             structuredFailure: reading.structuredFailure,

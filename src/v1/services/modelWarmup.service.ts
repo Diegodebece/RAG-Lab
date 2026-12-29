@@ -22,10 +22,11 @@ interface WarmUp {
 // the warm-up that is running, if any
 let running: WarmUp | null = null;
 
-// Runs one load. One that fails does not keep the other from being tried; a load that was stopped is not a failure.
+// Runs one load in a turn of the model server, like any other request to it. One that fails does not keep the other from being
+// tried; a load that was stopped, also while waiting for its turn, is not a failure.
 const tryLoad = async (model: string, load: () => Promise<unknown>, signal: AbortSignal): Promise<void> => {
     try {
-        await load();
+        await runWithModelTurnService(load, { signal });
     } catch (error) {
         if (!signal.aborted) {
             console.warn(`Could not load ${model} ahead of time (${describeErrorByNameAndCode(error)}): the first question will wait for it`);
@@ -33,22 +34,14 @@ const tryLoad = async (model: string, load: () => Promise<unknown>, signal: Abor
     }
 };
 
-// Both loads take one turn of the model server, like any other request to it, each with OLLAMA_TIMEOUT_MS (the first load
-// after a boot takes far longer than a question may).
+// Each load takes a turn of its own, and the second is asked for only when the first has ended, so a question that arrives
+// meanwhile waits for one load and not for both. The embedding model goes first: it is the one a question and an index need
+// first. Each has OLLAMA_TIMEOUT_MS (the first load after a boot takes far longer than a question may).
 const loadModels = async (signal: AbortSignal): Promise<void> => {
-    try {
-        await runWithModelTurnService(async () => {
-            const options = { timeoutMs: OLLAMA_TIMEOUT_MS, signal };
+    const options = { timeoutMs: OLLAMA_TIMEOUT_MS, signal };
 
-            await tryLoad(ANSWER_MODEL, () => loadChatModelService(ANSWER_MODEL, options), signal);
-            await tryLoad(EMBEDDING_MODEL, () => embedTextsService(EMBEDDING_MODEL, [WARM_UP_TEXT], options), signal);
-        }, { signal });
-    } catch (error) {
-        // the wait for the turn ends with an error only when the warm-up is stopped
-        if (!signal.aborted) {
-            console.warn(`Could not load the models ahead of time (${describeErrorByNameAndCode(error)})`);
-        }
-    }
+    await tryLoad(EMBEDDING_MODEL, () => embedTextsService(EMBEDDING_MODEL, [WARM_UP_TEXT], options), signal);
+    await tryLoad(ANSWER_MODEL, () => loadChatModelService(ANSWER_MODEL, options), signal);
 };
 
 // Never rejects, so server.ts can start it in the background. A call made while one runs shares it.

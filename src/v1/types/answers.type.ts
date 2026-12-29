@@ -72,6 +72,10 @@ export interface AnswerRun {
     status: AnswerStatus;
     answer: string;
     answerHiddenCharacters: number;
+    // the returned answer holds something a viewer would turn into a link or an element; the text is not changed
+    answerHasLinks: boolean;
+    // the characters kept from the model in the question, the filename and the fragments; null when no chat was sent
+    filteredCharacters: number | null;
     citations: string[];
     citationsValid: boolean | null;
     structuredFailure: StructuredFailure | null;

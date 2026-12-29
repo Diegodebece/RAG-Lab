@@ -15,7 +15,7 @@ const toCancelSignal = (req: Request<{ id: string }>, res: Response): AbortSigna
         }
     });
 
-    if (req.destroyed || res.closed) {
+    if (res.closed || req.socket.destroyed) {
         cancelled.abort();
     }
 
