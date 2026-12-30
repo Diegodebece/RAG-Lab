@@ -19,13 +19,24 @@ const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[
 // the byte order mark (code point 65279), made from its number so that no invisible character has to appear in this file
 const BYTE_ORDER_MARK = new RegExp(String.fromCodePoint(0xfeff), "g");
 
-// one mark more than the most allowed in a row. The lookbehind lets a match start only where a run starts, which keeps the
-// cost linear
-const TOO_MANY_MARKS = new RegExp(`(?<!\\p{M})\\p{M}{${MAX_COMBINING_MARKS_IN_A_ROW + 1}}`, "u");
+// Every character that can join the one before it, so that normalization works on them together: the combining marks, the
+// conjoining Hangul vowels and finals, and two Kirat Rai vowel signs. Nothing outside this class joins backwards, so a bound on
+// a run of it bounds every segment that normalize works on. A test checks the class against the runtime's Unicode data
+const JOINING_CHARACTER = String.raw`[\p{M}\u1161-\u1175\u11A8-\u11C2\u{16D67}\u{16D68}]`;
+
+// one more than the most allowed in a row. The fixed count alone keeps the search linear; the lookbehind saves trying again
+// from inside a run (a constant factor)
+const TOO_LONG_RUN = new RegExp(`(?<!${JOINING_CHARACTER})${JOINING_CHARACTER}{${MAX_COMBINING_MARKS_IN_A_ROW + 1}}`, "u");
+
+const assertNoLongRun = (text: string): void => {
+    if (TOO_LONG_RUN.test(text)) {
+        throw new AppError(400, `The text has more than ${MAX_COMBINING_MARKS_IN_A_ROW} combining marks in a row`);
+    }
+};
 
 // Cleans text extracted by the browser before it is chunked and stored.
 // Returns an empty string when nothing readable is left; the caller decides whether that is an error.
-// Refuses (400) a text with too long a run of combining marks, before it is normalized.
+// Refuses (400) a text with too long a run of joining characters, as typed or once normalized.
 export const sanitizeText = (text: string): string => {
     const cleaned = text
         // first, so that a deletion cannot join two halves into a pair
@@ -37,10 +48,13 @@ export const sanitizeText = (text: string): string => {
         .replace(SEPARATING_RUN, "\n")
         .replace(SEPARATORS_LEFT, "");
 
-    // after the deletions, which can join two runs, and before normalization, which is quadratic on a long one
-    if (TOO_MANY_MARKS.test(cleaned)) {
-        throw new AppError(400, `The text has more than ${MAX_COMBINING_MARKS_IN_A_ROW} combining marks in a row`);
-    }
+    // after the deletions, which can join two runs, and before normalization, whose cost this bounds
+    assertNoLongRun(cleaned);
 
-    return cleaned.normalize("NFC").trim();
+    const normalized = cleaned.normalize("NFC");
+
+    // normalization lengthens some runs (U+0344, U+0958): checked again, so that what is returned is accepted by a second pass
+    assertNoLongRun(normalized);
+
+    return normalized.trim();
 };
