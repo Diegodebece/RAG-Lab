@@ -1,5 +1,14 @@
-// C0 and C1 control characters except tab (\u0009) and line feed (\u000A); also removes \u0000, which PostgreSQL rejects in text
-const CONTROL_CHARACTERS = /[\u0000-\u0008\u000B-\u001F\u007F-\u009F]/g;
+// C0 and C1 control characters that are simply deleted: all but tab (\u0009), line feed (\u000A), vertical tab (\u000B),
+// form feed (\u000C) and next line (\u0085). Also removes \u0000, which PostgreSQL rejects in text
+const CONTROL_CHARACTERS = /[\u0000-\u0008\u000D-\u001F\u007F-\u0084\u0086-\u009F]/g;
+
+// Vertical tab, form feed and next line can be all that separates two words, so a run of them with no whitespace on either side
+// becomes a line feed. JavaScript's \s matches \u000B, \u000C and \uFEFF but not \u0085, so the lookarounds add it.
+// They cover the run's own characters too: a match can only start where a run starts, which keeps the cost linear
+const SEPARATING_RUN = /(?<![\s\u0085])[\u000B\u000C\u0085]+(?![\s\u0085])/g;
+
+// what is left of the three after that is next to whitespace, and is deleted
+const SEPARATORS_LEFT = /[\u000B\u000C\u0085]/g;
 
 // half of a surrogate pair without its other half: not valid UTF-16, so it cannot become valid UTF-8
 const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
@@ -13,6 +22,9 @@ export const sanitizeText = (text: string): string => text
     .replace(LONE_SURROGATE, "�")
     .normalize("NFC")
     .replace(/\r\n?/g, "\n")
+    // deleted characters count as absent, so they go before a run and its neighbors are looked at
     .replace(CONTROL_CHARACTERS, "")
     .replace(BYTE_ORDER_MARK, "")
+    .replace(SEPARATING_RUN, "\n")
+    .replace(SEPARATORS_LEFT, "")
     .trim();

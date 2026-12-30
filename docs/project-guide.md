@@ -577,9 +577,17 @@ The audits of layer 6 (2026-12-29) found nothing critical or high. One suspicion
 > - F3 (layer 10): measuring the index before admission (10 to 25 ms of CPU for the largest document at the default cap, plus the read, bounded today by the per-minute limit).
 > - O7 (an evaluated change, through the experiment loop): the filename repeated in every fragment of the prompt.
 > - O8 (an evaluated change, through the experiment loop): embedding the filtered text.
-> - Layer 4's `sanitizeText` deletes form feeds, vertical tabs and U+0085 at upload, which can join words of text taken from PDFs. Not fixed in layer 6.
+> - ~~Layer 4's `sanitizeText` deletes form feeds, vertical tabs and U+0085 at upload, which can join words of text taken from PDFs. Not fixed in layer 6.~~ Fixed on 2026-12-29: where nothing else separates the words, they become a line feed (section 11, "The text"). Documents already stored are not repaired.
 > - F7 (layer 13): a forced shutdown can leave one question uncounted.
 > - The cap of a streamed answer (NDJSON, layer 11).
+
+> [!NOTE]
+> **Decision:** the audit of the fix to the text cleaning (2026-12-29) found these, all older than the fix; they are not fixed in it:
+>
+> - The cost of Unicode normalization (`normalize("NFC")` on an uploaded text and its filename) is not bounded for hostile input. It waits for its own fix, before the project is public.
+> - The cleaning normalizes and converts line endings before it deletes control characters, so in rare texts the stored text is not NFC and the same text can have two hashes. The harness cleans until the text is stable, so it is safe.
+> - A comment in `documents.service.ts` understates how much normalization can lengthen a text; the check itself is right.
+> - An evidence quote that contains U+0085 is never found by the harness, and its case is reported as unmatched.
 
 ## 10. Process metrics
 
@@ -663,9 +671,11 @@ A document is `{ id, filename, characterCount, contentHash, createdAt, indexes }
 
 ### The text
 
-The browser extracts the text; the server never receives a file. `sanitizeText` cleans it before anything else uses it: a half of a surrogate pair without its other half becomes U+FFFD, the text is normalized to Unicode NFC, CRLF and CR become LF, control characters except tab and line feed and the byte order mark are removed, and the ends are trimmed. A text with nothing left is a 400 "The document has no readable text". The stored text, its hash and its chunks all come from the cleaned text. The length limit is `MAX_DOCUMENT_CHARACTERS` (1,000,000 by default, at most 5,000,000), in UTF-16 units, checked by the validator on the text as sent and again on the cleaned text (normalization can make a text a few characters longer). The body limit of the upload route is derived: 3 bytes per allowed character plus 16 kB (`DOCUMENT_BODY_LIMIT`), so about 3 MB by default, much more than the 16 kB of the configuration routes. The filename is trimmed and normalized to NFC, has 1 to 255 characters, and refuses control characters and the invisible marks that reverse the direction of text (U+061C, U+200E, U+200F, U+202A to U+202E, U+2066 to U+2069).
+The browser extracts the text; the server never receives a file. `sanitizeText` cleans it before anything else uses it: a half of a surrogate pair without its other half becomes U+FFFD, the text is normalized to Unicode NFC, CRLF and CR become LF, control characters except tab and line feed and the byte order mark are removed, and the ends are trimmed. Three of those controls can be all that separates two words: vertical tab (U+000B), form feed (U+000C) and next line (U+0085). A run of one or more of them becomes one line feed when no whitespace touches it on either side, and is removed when whitespace does; the other removed characters are deleted first and count as absent when this is decided (U+001C to U+001F are among them). A text with nothing left is a 400 "The document has no readable text". The stored text, its hash and its chunks all come from the cleaned text. The length limit is `MAX_DOCUMENT_CHARACTERS` (1,000,000 by default, at most 5,000,000), in UTF-16 units, checked by the validator on the text as sent and again on the cleaned text (normalization can make a text longer). The body limit of the upload route is derived: 3 bytes per allowed character plus 16 kB (`DOCUMENT_BODY_LIMIT`), so about 3 MB by default, much more than the 16 kB of the configuration routes. The filename is trimmed and normalized to NFC, has 1 to 255 characters, and refuses control characters and the invisible marks that reverse the direction of text (U+061C, U+200E, U+200F, U+202A to U+202E, U+2066 to U+2069).
 
 The text is stored with its line breaks. The chunker is RAG Web's `chunkText` as it is: whole words, every run of whitespace (line breaks included) collapsed to one space, no overlap, a word longer than a chunk cut by code point so a pair of surrogates is never split, and a size in characters of at least 2. Each index applies it to the stored text at its own size, so any size can be built later without uploading again.
+
+A document stored before 2026-12-29 is left as it is: a new index of it is still built from its stored text, where those three characters were already deleted, so joined words cannot be detected or repaired. Uploading the original file again tells. A 409 "You already have a document with this text" means the stored copy was fine. A 202 means the cleaned text is different, so the old copy most likely had joined words and can be deleted; the new one uses a document place and a build.
 
 Invisible characters other than those removed above (zero-width characters, direction controls, Unicode tag characters) stay in the stored text on purpose. Layer 6 filters them when it builds a prompt (section 14, "The prompt").
 
@@ -751,7 +761,7 @@ Only `createDocumentService` and `createDocumentIndexService` spend the build ca
 
 ### Reused from RAG Web
 
-`chunkText` as it is (the evaluated chunker), the text cleaning (`sanitizeText`, without the literal byte order mark in the source: it is written from its number), and the filename rule. The chunk sizes, the model and the default of 1000 characters are layer 3's settings. No evaluated value changed.
+`chunkText` as it is (the evaluated chunker), the text cleaning (`sanitizeText`, without the literal byte order mark in the source: it is written from its number; since 2026-12-29 it differs from RAG Web's in what it does with vertical tab, form feed and next line), and the filename rule. The chunk sizes, the model and the default of 1000 characters are layer 3's settings. No evaluated value changed.
 
 ### Tests
 
@@ -773,6 +783,9 @@ The tests use the fake Ollama of `test/doubles/fakeOllama.ts`, which gained the 
 
 > [!NOTE]
 > **Decision (D4):** the sanitized text is stored in `documents.text` with its line breaks (2026-11-27, the owner's decision), so any chunk size, and later other chunkers, can be built from it without uploading again. The owner would like a 1-day lifetime for documents later (D15).
+
+> [!NOTE]
+> **Decision:** vertical tab, form feed and next line become a line feed only when nothing else separates the words, and documents already stored are left alone (2026-12-29, the owner's decision, with the plan of the fix). Always a line feed was rejected: a page break often comes with a line feed, so it would leave a blank line, a false paragraph for a later paragraph-aware index. Always a space was rejected: it loses a line break, which the stored text keeps on purpose. A text that was not damaged keeps its hash. Stored documents lost the characters, so the damaged ones cannot be detected or repaired; uploading the original file again tells (see "The text"). The 11 evaluation documents contain none of the three characters and their cleaned text is identical before and after, so their hashes and earlier results stand. No evaluated value, migration or dependency changed.
 
 > [!NOTE]
 > **Decision (D5):** an upload creates the document and its first index and answers 202; a missing `chunkSize` or `embeddingModel` comes from the default profile through the resolver (2026-11-27, the owner's decision). `POST /v1/documents/:id/indexes` answers 202 for a new index, 200 for one that is queued, indexing or ready (nothing is built, no cap is looked at), and 202 for a failed one, which is queued again with the same id and counts as a build.

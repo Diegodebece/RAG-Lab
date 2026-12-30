@@ -1011,8 +1011,11 @@ paths:
 
         The text is cleaned before it is stored: invalid UTF-16 halves become U+FFFD, it is normalized to Unicode
         NFC, line breaks become `\n`, control characters (except tab and line feed) and the byte order mark are
-        removed, and the ends are trimmed. Line breaks stay in the stored text. Invisible characters such as
-        zero-width spaces, direction marks and tag characters are not removed at this point. The length limit
+        removed, and the ends are trimmed. One case differs: a run of vertical tabs (U+000B), form feeds (U+000C)
+        or next line characters (U+0085) with no whitespace on either side becomes one line feed, so that two words
+        stay apart (the other removed characters do not count as neighbors). Line breaks stay in the stored text.
+        Invisible characters such as zero-width spaces, direction marks and tag characters are not removed at this
+        point. The length limit
         (`documents.maxCharacters` of `GET /v1/configuration`, 1,000,000 by default, in UTF-16 units) is checked on the
         text as sent, and again after cleaning.
 
