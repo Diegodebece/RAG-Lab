@@ -2,7 +2,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { sanitizeText } from "../../src/v1/utils/sanitizeText.util.js";
 import { AppError } from "../../src/v1/utils/appError.util.js";
-import { HOSTILE_BRIDGED_RUNS, HOSTILE_JOINERS, HOSTILE_MARKS, HOSTILE_TIME_BOUND_MS } from "../hostileMarks.js";
+import { HOSTILE_BRIDGED_RUNS, HOSTILE_JOINERS, HOSTILE_MARKS, HOSTILE_RUNS_JOINED_BY_DELETION, HOSTILE_TIME_BOUND_MS } from "../hostileMarks.js";
 
 // U+FEFF, made from its number so that no invisible character has to appear in this file
 const BYTE_ORDER_MARK = String.fromCodePoint(0xfeff);
@@ -286,6 +286,13 @@ describe("sanitizeText: a run of combining marks", () => {
     // normalizing a long run of marks in the wrong order takes time that grows with the square of its length
     it("refuses a long run of marks in the wrong order quickly", () => {
         refusedQuickly(HOSTILE_MARKS);
+    });
+
+    // a check of the text as typed would let this through to normalize: the deletions make its long run
+    it("refuses quickly short runs in the wrong order that only a deleted U+0000 keeps apart", () => {
+        assert.doesNotMatch(HOSTILE_RUNS_JOINED_BY_DELETION, /\p{M}{31}/u, "no run is over the limit as typed");
+
+        refusedQuickly(HOSTILE_RUNS_JOINED_BY_DELETION);
     });
 
     it("accepts a run of exactly 30 marks", () => {
