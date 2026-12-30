@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import type { Schema, ValidationResult } from "joi";
 import { createProfileSchema, updateProfileSchema } from "../../src/v1/validators/profiles.validator.js";
 import { ELLIPSIS, LONG_KEY, LONG_KEY_DETAIL, PROTO_WITH_OTHER_ERRORS, assertDetails } from "../configurationFixtures.js";
+import { HOSTILE_MARKS, HOSTILE_TIME_BOUND_MS } from "../hostileMarks.js";
 
 // validated the way validateBodyMiddleware does it: every problem is collected, not only the first
 const validate = (schema: Schema, body: unknown): ValidationResult => schema.validate(body, { abortEarly: false });
@@ -14,6 +15,7 @@ const refusedFields = (result: ValidationResult): string[] => (result.error?.det
 
 const INVISIBLE_NAME = "Name cannot contain control or invisible characters";
 const NO_LETTER = "Name must contain a letter, number, symbol or punctuation";
+const LENGTH_MESSAGE = "Name cannot have more than 100 characters";
 
 // Characters that draw nothing (or look like a blank) but are not format characters, so the category check did not
 // catch them: the Hangul fillers U+3164, U+115F, U+1160 and U+FFA0, the combining grapheme joiner U+034F and the
@@ -94,6 +96,18 @@ describe("the create profile schema", () => {
     });
 });
 
+describe("the name of a profile: a long run of combining marks", () => {
+    it("is refused quickly when the marks are in the wrong order, with the length message", () => {
+        const started = performance.now();
+
+        const result = validate(createProfileSchema, { name: HOSTILE_MARKS });
+
+        const elapsed = performance.now() - started;
+        assert.ok(elapsed < HOSTILE_TIME_BOUND_MS, `it took ${elapsed} ms`);
+        assert.deepEqual(messagesOf(result), [LENGTH_MESSAGE]);
+    });
+});
+
 describe("the update profile schema", () => {
     const update = (body: unknown): ValidationResult => validate(updateProfileSchema, body);
 
@@ -170,6 +184,26 @@ for (const [form, run] of forms) {
             for (const name of ["", "   ", "a".repeat(101), ` ${"a".repeat(101)} `]) {
                 assert.deepEqual(refusedFields(run({ name })), ["name"], JSON.stringify(name).slice(0, 30));
             }
+        });
+
+        it("gives one detail, the length one, for 401 zero-width spaces: the field ends before anything else looks at it", () => {
+            const result = run({ name: String.fromCodePoint(0x200b).repeat(401) });
+
+            assert.deepEqual(messagesOf(result), [LENGTH_MESSAGE]);
+            assert.deepEqual(refusedFields(result), ["name"]);
+        });
+
+        it("accepts a Vietnamese name of 100 characters typed decomposed, and gives it back composed", () => {
+            // "Tieng Viet" with its marks, 10 characters, ten times
+            const composed = String.fromCodePoint(0x54, 0x69, 0x1ebf, 0x6e, 0x67, 0x20, 0x56, 0x69, 0x1ec7, 0x74).repeat(10);
+            const decomposed = composed.normalize("NFD");
+            assert.equal(composed.length, 100);
+            assert.ok(decomposed.length > 100);
+
+            const result = run({ name: decomposed });
+
+            assert.equal(result.error, undefined);
+            assert.equal(result.value.name, composed);
         });
 
         it("refuses a name that is not text", () => {

@@ -308,6 +308,25 @@ describe("POST /v1/documents: what is refused with a 400", () => {
     });
 });
 
+describe("POST /v1/documents: a text with a long run of combining marks", () => {
+    it("answers 400 to 31 marks in a row, stores nothing and counts no build, and accepts a valid upload right after", { timeout: 30_000 }, async () => {
+        const ana = await createTestUser({ email: "ana@example.com" });
+        const text = `A short invented text with a${String.fromCodePoint(0x301).repeat(31)} letter.`;
+
+        const response = await upload(ana.auth, { filename: "marks.txt", text });
+
+        assert.equal(response.status, 400);
+        assert.deepEqual(response.body, { message: "The text has more than 30 combining marks in a row" });
+        for (const table of ["documents", "document_indexes", "chunks", "index_build_usage"] as const) {
+            assert.equal(await countRows(table), 0, table);
+        }
+
+        const next = await upload(ana.auth, { filename: "notes.txt", text: sampleOf("after the marks") });
+
+        assert.equal(next.status, 202, JSON.stringify(next.body));
+    });
+});
+
 describe("POST /v1/documents: the size of the body", () => {
     // the bytes of a body whose text is made of `length` letters, to put a body exactly at, or one byte over, the limit
     const bodyOfBytes = (bytes: number): string => {

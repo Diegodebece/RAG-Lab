@@ -342,6 +342,25 @@ describe("what the harness refuses before it spends anything", () => {
         assert.deepEqual(server.requests, [], "no request, not even a login");
     });
 
+    for (const [label, changes] of [["a sweep", {}], ["a check", { check: true }]] as const) {
+        it(`stops ${label} on a document with 31 combining marks in a row, naming the document and the reason and none of its text, before any request`, { timeout: 60_000 }, async () => {
+            const lines: string[] = [];
+            const text = `${DOCUMENT_TEXT}\n\nAn invented ending a${String.fromCodePoint(0x301).repeat(31)} here.`;
+            const dataDirectory = await newDataFolder(CASES, { [DOCUMENT_NAME]: text });
+
+            const outcome = await runRetrievalSweep(sweepOptions(dataDirectory, lines, changes));
+
+            assert.equal(outcome.exitCode, 1, JSON.stringify(outcome));
+            assert.equal(outcome.folder, null);
+            assert.equal(outcome.message, `The document ${DOCUMENT_NAME} cannot be used: The text has more than 30 combining marks in a row`);
+            for (const piece of [sentence("alpha", 0), sentence("alpha", 3), "An invented ending"]) {
+                assert.ok(!lines.join("\n").includes(piece), `a printed line holds "${piece}"`);
+            }
+            assert.deepEqual(server.requests, [], "no request, not even a login");
+            assert.deepEqual(fake.requests, [], "nor to the model server");
+        });
+    }
+
     it("refuses a chunk size that is not one of the allowed sizes, naming it, and uploads nothing", { timeout: 30_000 }, async () => {
         const lines: string[] = [];
 

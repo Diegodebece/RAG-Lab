@@ -2,6 +2,7 @@ import "./relaxedLimits.js";
 import { after, before, beforeEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import request from "supertest";
+import { HOSTILE_MARKS, HOSTILE_TIME_BOUND_MS } from "../hostileMarks.js";
 
 // Abuse and edge cases of the two routes that take an email and a password: login (public) and the creation of an
 // account (an admin's). The limits are raised so they do not interfere; the limits themselves are covered by
@@ -61,6 +62,20 @@ for (const [name, send] of routes) {
 
             assert.equal(response.status, 400);
             assert.ok(Date.now() - started < 1000, "it did not hash, query or work on the email before refusing it");
+        });
+
+        it("rejects an email with a long run of combining marks in the wrong order quickly", { timeout: 15_000 }, async () => {
+            const body = { email: `${HOSTILE_MARKS}@example.com`, password };
+            // about 80 kB: under the limit of 100 kB, so it is the validator that answers
+            assert.ok(Buffer.byteLength(JSON.stringify(body)) < 100 * 1024);
+
+            const started = Date.now();
+            const response = await send(body);
+            const elapsed = Date.now() - started;
+
+            assert.equal(response.status, 400);
+            assert.deepEqual(response.body.details, ["Email cannot have more than 254 characters"]);
+            assert.ok(elapsed < HOSTILE_TIME_BOUND_MS, `it took ${elapsed} ms`);
         });
 
         it("answers a body over the size limit with 413 and the usual error shape", { timeout: 15_000 }, async () => {

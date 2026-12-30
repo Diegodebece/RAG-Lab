@@ -1,6 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import type { ValidationResult } from "joi";
+import { HOSTILE_MARKS, HOSTILE_TIME_BOUND_MS } from "../hostileMarks.js";
 
 // The longest text is read when the limits load, so a small one is set before the validator is imported: the tests below
 // write the texts at the edge of it without making a megabyte of them.
@@ -104,6 +105,64 @@ describe("createDocumentSchema: the filename", () => {
         for (const filename of names) {
             assert.equal(validate({ filename, text: VALID_TEXT }).error, undefined, filename);
         }
+    });
+});
+
+const LENGTH_MESSAGE = "Filename cannot have more than 255 characters";
+const FORBIDDEN_MESSAGE = "Filename contains control or text-direction characters";
+
+// U+0001: a control character that trimming leaves in place
+const CONTROL = String.fromCodePoint(0x01);
+
+describe("createDocumentSchema: a filename far over the limit", () => {
+    it("gives one detail, the length one, for 1,021 control characters: the field ends before anything else looks at it", () => {
+        const result = validate({ filename: CONTROL.repeat(1021), text: VALID_TEXT });
+
+        assert.deepEqual(messagesOf(result), [LENGTH_MESSAGE]);
+        assert.deepEqual(pathsOf(result), ["filename"]);
+    });
+
+    it("judges 1,020 control characters (4 times the limit) like any filename: both its length and its characters are reported", () => {
+        const result = validate({ filename: CONTROL.repeat(1020), text: VALID_TEXT });
+
+        assert.deepEqual(messagesOf(result), [LENGTH_MESSAGE, FORBIDDEN_MESSAGE]);
+    });
+
+    it("still reports a chunk size that is not allowed next to the over-long filename", () => {
+        const result = validate({ filename: "x".repeat(1021), text: VALID_TEXT, chunkSize: 400 });
+
+        assert.deepEqual(messagesOf(result), [LENGTH_MESSAGE, CHUNK_SIZE_MESSAGE]);
+        assert.deepEqual(pathsOf(result), ["filename", "chunkSize"]);
+    });
+
+    it("refuses a long run of combining marks in the wrong order quickly, with the length message", () => {
+        const started = performance.now();
+
+        const result = validate({ filename: HOSTILE_MARKS, text: VALID_TEXT });
+
+        const elapsed = performance.now() - started;
+        assert.ok(elapsed < HOSTILE_TIME_BOUND_MS, `it took ${elapsed} ms`);
+        assert.deepEqual(messagesOf(result), [LENGTH_MESSAGE]);
+    });
+
+    it("accepts 255 characters that take 1,020 units as typed (U+1F82 decomposed) and gives back the 255", () => {
+        const composed = String.fromCodePoint(0x1f82).repeat(255);
+        const decomposed = composed.normalize("NFD");
+        assert.equal(decomposed.length, 1020);
+
+        const result = validate({ filename: decomposed, text: VALID_TEXT });
+
+        assert.equal(result.error, undefined);
+        assert.equal(result.value.filename, composed);
+    });
+
+    it("accepts a filename with thousands of spaces around it: they do not count", () => {
+        const spaces = " ".repeat(5000);
+
+        const result = validate({ filename: `${spaces}notes.txt${spaces}`, text: VALID_TEXT });
+
+        assert.equal(result.error, undefined);
+        assert.equal(result.value.filename, "notes.txt");
     });
 });
 
