@@ -3,6 +3,7 @@ import { FILENAME_MAX_LENGTH } from "../config/indexing.config.js";
 import { MAX_DOCUMENT_CHARACTERS } from "../config/limits.config.js";
 import type { ConfigurationSettings } from "../types/configuration.type.js";
 import { settingRuleFor } from "./configuration.validator.js";
+import { normalizedStringRule } from "./normalizedString.validator.js";
 
 // The index-time settings of the first index of a document: both optional, and a missing one comes from the default
 // profile. No question-time setting, owner, status or hash is accepted (Joi refuses unknown keys).
@@ -27,7 +28,7 @@ const FORBIDDEN_FILENAME_CHARACTERS = new RegExp(`[${FORBIDDEN_FILENAME_RANGES.m
 // The text is not trimmed here: the service cleans it (sanitizeText) before chunking. Its length is in UTF-16 units, the
 // unit of the database's character count.
 export const createDocumentSchema = Joi.object<CreateDocumentInput>({
-    filename: Joi.string().normalize("NFC").trim().min(1).max(FILENAME_MAX_LENGTH).pattern(FORBIDDEN_FILENAME_CHARACTERS, { invert: true }).required().messages({
+    filename: normalizedStringRule(FILENAME_MAX_LENGTH).min(1).pattern(FORBIDDEN_FILENAME_CHARACTERS, { invert: true }).required().messages({
         "string.base": "Filename must be a string",
         "string.empty": "Filename cannot be empty",
         "string.max": "Filename cannot have more than {#limit} characters",

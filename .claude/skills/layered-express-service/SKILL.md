@@ -79,6 +79,7 @@ The template assumes PostgreSQL with `pg` and the `pool` / `withTransaction` fro
 - A statement that must apply only if the row is still as it was read (a password change, a rehash at login) carries that as a condition (`WHERE id = $1 AND password_hash = $3`). When it matches no row because another request got there first, throw a 409 with a message that says to try again; never overwrite what the other request wrote.
 - A change that depends on the state of more than one row (an admin changes another account, and the actor must still be an admin) runs in one `withTransaction`: lock the rows involved with `SELECT ... FOR UPDATE ... ORDER BY id` (the same order in every call, so two calls cannot wait for each other), re-check the actor's right on the locked row, then make the change. A check made earlier by a middleware can be out of date by the time the change runs.
 - A database that cannot be reached is not an `AppError` the service throws: let the driver's error bubble up, and `errorMiddleware` answers 503 (`isDatabaseUnreachableError`).
+- A service that cleans a long client text (`sanitizeText`) deletes what is to be deleted first, then bounds every run of combining marks (and of the other characters that join the one before them) before it calls `normalize`, and again after it, so what is stored passes a second cleaning. A longer run is a 400 `AppError`, thrown before anything is stored or counted against a cap.
 
 ### Accounts and passwords
 

@@ -243,7 +243,7 @@ Accounts, login, logout, tokens that can be revoked, and the limits that protect
 
 ### Accounts
 
-The `users` table (migration `003_users.sql`) holds `id` (UUID), `email`, `password_hash`, `role` (`user` or `admin`), `status` (`active` or `disabled`), `token_version` and `created_at`. There is a unique index on `lower(email)`, so an email is one account whatever its capitalization, and a `CHECK` keeps it within 254 characters. Emails are trimmed, lowercased and normalized to Unicode NFC by the validator before they are checked and stored, and the same rule (`emailRule`) is used by login, by account creation and by `create-admin`. The API never returns the hash or the token version (`User` type: `id`, `email`, `role`, `status`, `createdAt`).
+The `users` table (migration `003_users.sql`) holds `id` (UUID), `email`, `password_hash`, `role` (`user` or `admin`), `status` (`active` or `disabled`), `token_version` and `created_at`. There is a unique index on `lower(email)`, so an email is one account whatever its capitalization, and a `CHECK` keeps it within 254 characters. Emails are trimmed, lowercased and normalized to Unicode NFC by the validator before they are checked and stored, and the same rule (`emailRule`) is used by login, by account creation and by `create-admin`. A value whose trimmed length is over 4 times the limit is refused before it is normalized (section 11, "The text"). The API never returns the hash or the token version (`User` type: `id`, `email`, `role`, `status`, `createdAt`).
 
 There is no self-registration. The first admin comes from `npm run create-admin -- <email>` (`src/createAdmin.ts`): it connects with `DATABASE_URL` like the server, creates an `admin` account with a random 24-character password (18 random bytes in base64url, 144 bits) and prints it once; only its hash is stored. An existing email stops it without printing a password. The admin then creates the other accounts with `POST /v1/users`, and changes their role or status with `PATCH /v1/users/:id`.
 
@@ -401,7 +401,7 @@ After the schema check, `getConfigurationProblemsService` (called from `server.t
 
 ### Profile names
 
-The validator (`profiles.validator.ts`) stores the name in Unicode form NFC, with every space of category `Zs` turned into a plain space and the ends trimmed, so two spellings of the same text are one name. It refuses control, format, surrogate and line or paragraph separator characters, and the characters that draw nothing without being any of those (U+3164, U+115F, U+1160, U+FFA0, U+034F, U+2800). The name must hold a letter, number, symbol or punctuation. Because the zero-width joiner is a format character, joined emoji sequences are refused; a variation selector after an emoji is accepted. Joi counts UTF-16 units, so a name of emoji may be refused a little before 100 characters, never accepted past it.
+The validator (`profiles.validator.ts`) stores the name in Unicode form NFC, with every space of category `Zs` turned into a plain space and the ends trimmed, so two spellings of the same text are one name. A value whose trimmed length is over 4 times the 100 characters is refused before it is normalized, with the length message only (section 11, "The text"). It refuses control, format, surrogate and line or paragraph separator characters, and the characters that draw nothing without being any of those (U+3164, U+115F, U+1160, U+FFA0, U+034F, U+2800). The name must hold a letter, number, symbol or punctuation. Because the zero-width joiner is a format character, joined emoji sequences are refused; a variation selector after an emoji is accepted. Joi counts UTF-16 units, so a name of emoji may be refused a little before 100 characters, never accepted past it.
 
 ### Limits
 
@@ -468,7 +468,7 @@ The 409 answers of a profile are: "A profile with that name already exists", "Yo
 
 ## 8. Contract for the frontend
 
-The contract is OpenAPI 3.1 in [api/openapi.yaml](api/openapi.yaml) (version 0.7.0), explained in [api/README.md](api/README.md). It holds `GET /v1/health`, the six account endpoints of section 6, the seven configuration and profile endpoints of section 7 (`resolve` with `documentId` and `index`, and the `questions` limits of the configuration, since layer 5), the seven document and index endpoints of section 11, the search endpoint of section 12, the ask endpoint of section 14, the schemas they use, and the shared answers every other `/v1` path gets (401, 403, 404, 429, 503). The client polls an index every 2 to 3 seconds until it is `ready` or `failed`; there is no live stream yet (layer 11). The contract notes that matter most to a frontend since layer 5 are in `api/README.md`: a fragment's text is shown as plain text, the resolve hash and a run's hash differ, and a search response can reach about 2.25 MB. Since layer 6 the first of them is that an answer is plain text, never HTML or Markdown, and its links and images are never loaded automatically.
+The contract is OpenAPI 3.1 in [api/openapi.yaml](api/openapi.yaml) (version 0.7.1), explained in [api/README.md](api/README.md). It holds `GET /v1/health`, the six account endpoints of section 6, the seven configuration and profile endpoints of section 7 (`resolve` with `documentId` and `index`, and the `questions` limits of the configuration, since layer 5), the seven document and index endpoints of section 11, the search endpoint of section 12, the ask endpoint of section 14, the schemas they use, and the shared answers every other `/v1` path gets (401, 403, 404, 429, 503). The client polls an index every 2 to 3 seconds until it is `ready` or `failed`; there is no live stream yet (layer 11). The contract notes that matter most to a frontend since layer 5 are in `api/README.md`: a fragment's text is shown as plain text, the resolve hash and a run's hash differ, and a search response can reach about 2.25 MB. Since layer 6 the first of them is that an answer is plain text, never HTML or Markdown, and its links and images are never loaded automatically.
 
 > [!NOTE]
 > **Decision:** the API contract is OpenAPI 3.1 YAML in `docs/api/` (2026-11-26). A machine-readable contract lets the frontend be built (and its client generated or checked) without reading the backend code, and it is frozen in layer 11.
@@ -584,10 +584,22 @@ The audits of layer 6 (2026-12-29) found nothing critical or high. One suspicion
 > [!NOTE]
 > **Decision:** the audit of the fix to the text cleaning (2026-12-29) found these, all older than the fix; they are not fixed in it:
 >
-> - The cost of Unicode normalization (`normalize("NFC")` on an uploaded text and its filename) is not bounded for hostile input. It waits for its own fix, before the project is public.
-> - The cleaning normalizes and converts line endings before it deletes control characters, so in rare texts the stored text is not NFC and the same text can have two hashes. The harness cleans until the text is stable, so it is safe.
-> - A comment in `documents.service.ts` understates how much normalization can lengthen a text; the check itself is right.
+> - ~~The cost of Unicode normalization (`normalize("NFC")` on an uploaded text and its filename) is not bounded for hostile input. It waits for its own fix, before the project is public.~~ Fixed on 2026-12-29 (section 11, "The text").
+> - ~~The cleaning normalizes and converts line endings before it deletes control characters, so in rare texts the stored text is not NFC and the same text can have two hashes. The harness cleans until the text is stable, so it is safe.~~ Fixed on 2026-12-29: the deletions come first (section 11, "The text"). Documents already stored are left alone.
+> - ~~A comment in `documents.service.ts` understates how much normalization can lengthen a text; the check itself is right.~~ Fixed on 2026-12-29.
 > - An evidence quote that contains U+0085 is never found by the harness, and its case is reported as unmatched.
+
+> [!NOTE]
+> **Decision:** the audits of the bound on normalization (2026-12-29) found these, all older than that change; they are not fixed in it:
+>
+> - A request body with very many unknown fields costs more work than it should, and can be answered 500 instead of 400.
+> - A logout and a login restart the per-minute counters of uploads and index builds, which are keyed by the token version (I2 of layer 4, layer 10).
+> - An upload is cleaned and cut in chunks before the caps on builds are looked at (only the documents cap is checked first).
+> - An email is lowercased after NFC and not normalized again, so for a few letters two spellings of an address are two accounts. Only admins create accounts.
+> - The failed-login counter per email measures the length of the trimmed value as sent, the validator that of the composed one.
+> - A filename accepts lone surrogates and some invisible characters.
+> - An empty `CORS_ORIGINS` allows any origin, with no warning at startup (requiring it is already deferred above, layers 11 and 13).
+> - The index is measured before admission: F3 of layer 6, listed above (layer 10).
 
 ## 10. Process metrics
 
@@ -671,11 +683,13 @@ A document is `{ id, filename, characterCount, contentHash, createdAt, indexes }
 
 ### The text
 
-The browser extracts the text; the server never receives a file. `sanitizeText` cleans it before anything else uses it: a half of a surrogate pair without its other half becomes U+FFFD, the text is normalized to Unicode NFC, CRLF and CR become LF, control characters except tab and line feed and the byte order mark are removed, and the ends are trimmed. Three of those controls can be all that separates two words: vertical tab (U+000B), form feed (U+000C) and next line (U+0085). A run of one or more of them becomes one line feed when no whitespace touches it on either side, and is removed when whitespace does; the other removed characters are deleted first and count as absent when this is decided (U+001C to U+001F are among them). A text with nothing left is a 400 "The document has no readable text". The stored text, its hash and its chunks all come from the cleaned text. The length limit is `MAX_DOCUMENT_CHARACTERS` (1,000,000 by default, at most 5,000,000), in UTF-16 units, checked by the validator on the text as sent and again on the cleaned text (normalization can make a text longer). The body limit of the upload route is derived: 3 bytes per allowed character plus 16 kB (`DOCUMENT_BODY_LIMIT`), so about 3 MB by default, much more than the 16 kB of the configuration routes. The filename is trimmed and normalized to NFC, has 1 to 255 characters, and refuses control characters and the invisible marks that reverse the direction of text (U+061C, U+200E, U+200F, U+202A to U+202E, U+2066 to U+2069).
+The browser extracts the text; the server never receives a file. `sanitizeText` cleans it before anything else uses it, in this order: a half of a surrogate pair without its other half becomes U+FFFD; control characters (except tab, line feed, carriage return and the three below) and the byte order mark are removed; CRLF and CR become LF; vertical tab, form feed and next line are handled as below; the runs of combining marks are checked; the text is normalized to Unicode NFC; the runs are checked again; and the ends are trimmed. Deleting first means a removed character no longer keeps a letter and its mark, or a CR and its LF, apart. A long run of combining marks can make Unicode normalization very slow, so the run is bounded: more than 30 in a row (`MAX_COMBINING_MARKS_IN_A_ROW`, the number of Unicode's Stream-Safe Text Format, UAX #15), counting with the combining marks the few other characters that join the one before them, is a 400 "The text has more than 30 combining marks in a row", with no `details`. It is checked before and after normalizing, so what is stored is always accepted by a second cleaning. Ordinary Korean text is not affected. Three of the control characters can be all that separates two words: vertical tab (U+000B), form feed (U+000C) and next line (U+0085). A run of one or more of them becomes one line feed when no whitespace touches it on either side, and is removed when whitespace does; the other removed characters are deleted first and count as absent when this is decided (U+001C to U+001F are among them). A text with nothing left is a 400 "The document has no readable text". The stored text, its hash and its chunks all come from the cleaned text. The length limit is `MAX_DOCUMENT_CHARACTERS` (1,000,000 by default, at most 5,000,000), in UTF-16 units, checked by the validator on the text as sent and again on the cleaned text (normalization can make a text longer). The body limit of the upload route is derived: 3 bytes per allowed character plus 16 kB (`DOCUMENT_BODY_LIMIT`), so about 3 MB by default, much more than the 16 kB of the configuration routes. The filename is trimmed and normalized to NFC, has 1 to 255 characters, and refuses control characters and the invisible marks that reverse the direction of text (U+061C, U+200E, U+200F, U+202A to U+202E, U+2066 to U+2069).
+
+The short fields a client types that are normalized (email, filename and profile name) go through one rule (`normalizedStringRule`): a value whose trimmed length is over 4 times the field's limit is refused before it is normalized, with the same length message as before (4 is the most one composed character can take when decomposed, so nothing accepted before is refused). Such a value reports only its length problem. The harness cleans each evaluation document the same way and stops with "The document <name> cannot be used: <message>" for one the server would refuse.
 
 The text is stored with its line breaks. The chunker is RAG Web's `chunkText` as it is: whole words, every run of whitespace (line breaks included) collapsed to one space, no overlap, a word longer than a chunk cut by code point so a pair of surrogates is never split, and a size in characters of at least 2. Each index applies it to the stored text at its own size, so any size can be built later without uploading again.
 
-A document stored before 2026-12-29 is left as it is: a new index of it is still built from its stored text, where those three characters were already deleted, so joined words cannot be detected or repaired. Uploading the original file again tells. A 409 "You already have a document with this text" means the stored copy was fine. A 202 means the cleaned text is different, so the old copy most likely had joined words and can be deleted; the new one uses a document place and a build.
+A document stored before 2026-12-29 is left as it is: a new index of it is still built from its stored text, where those three characters were already deleted, so joined words cannot be detected or repaired. Uploading the original file again tells. A 409 "You already have a document with this text" means the stored copy was fine. A 202 means the cleaned text is different, so the old copy most likely had joined words and can be deleted (more rarely, a deleted character had kept a letter and its mark, or a CR and its LF, apart); the new one uses a document place and a build.
 
 Invisible characters other than those removed above (zero-width characters, direction controls, Unicode tag characters) stay in the stored text on purpose. Layer 6 filters them when it builds a prompt (section 14, "The prompt").
 
@@ -746,6 +760,7 @@ A timeout takes the probe path like any other failure (changed in round 2): a re
 | Builds per day, all users | `MAX_INDEX_BUILDS_PER_DAY_TOTAL` (100, 1 to 10000) | 429 | every user's rows of the last 24 hours; bounds the GPU time |
 | Document length | `MAX_DOCUMENT_CHARACTERS` (1,000,000, 1 to 5,000,000) | 400 | UTF-16 units, on the text as sent and again after cleaning |
 | Upload body | derived: 3 bytes per character plus 16 kB | 413 | before the body is parsed |
+| Combining marks in a row | `MAX_COMBINING_MARKS_IN_A_ROW` (30, a constant in `indexing.config.ts`, not a variable) | 400 | the document's text, before and after NFC; nothing is stored and no build is counted, but the request counts in the uploads per minute |
 | One request to Ollama | `OLLAMA_TIMEOUT_MS` (120000, 1000 to 600000) | the probe path above | one batch |
 | One answer of Ollama | derived: `MAX_OLLAMA_ANSWER_BYTES`, 479,296 bytes (not a variable) | `MalformedModelAnswerError`, the generic 500 or "Indexing failed" | the bytes of the body, on the decompressed stream; a `Content-Length` over it is refused before reading |
 
@@ -761,7 +776,7 @@ Only `createDocumentService` and `createDocumentIndexService` spend the build ca
 
 ### Reused from RAG Web
 
-`chunkText` as it is (the evaluated chunker), the text cleaning (`sanitizeText`, without the literal byte order mark in the source: it is written from its number; since 2026-12-29 it differs from RAG Web's in what it does with vertical tab, form feed and next line), and the filename rule. The chunk sizes, the model and the default of 1000 characters are layer 3's settings. No evaluated value changed.
+`chunkText` as it is (the evaluated chunker), the text cleaning (`sanitizeText`, without the literal byte order mark in the source: it is written from its number; since 2026-12-29 it differs from RAG Web's in what it does with vertical tab, form feed and next line, in the order of its steps and in the bound on combining marks), and the filename rule (plus the length check before normalization). The chunk sizes, the model and the default of 1000 characters are layer 3's settings. No evaluated value changed.
 
 ### Tests
 
@@ -786,6 +801,21 @@ The tests use the fake Ollama of `test/doubles/fakeOllama.ts`, which gained the 
 
 > [!NOTE]
 > **Decision:** vertical tab, form feed and next line become a line feed only when nothing else separates the words, and documents already stored are left alone (2026-12-29, the owner's decision, with the plan of the fix). Always a line feed was rejected: a page break often comes with a line feed, so it would leave a blank line, a false paragraph for a later paragraph-aware index. Always a space was rejected: it loses a line break, which the stored text keeps on purpose. A text that was not damaged keeps its hash. Stored documents lost the characters, so the damaged ones cannot be detected or repaired; uploading the original file again tells (see "The text"). The 11 evaluation documents contain none of the three characters and their cleaned text is identical before and after, so their hashes and earlier results stand. No evaluated value, migration or dependency changed.
+
+> [!NOTE]
+> **Decision:** a document text with more than 30 combining marks in a row is refused with a 400 (2026-12-29, the owner's decision, with the plan). 30 is the number of Unicode's Stream-Safe Text Format (UAX #15), a constant in code. Nothing is stored and no build is counted; the request counts in the uploads per minute. Breaking the run with an invisible character was rejected (the stored text would hold something the user never sent), as was storing the run without normalizing it (the stored text would stop being always NFC). Limits of 64 and 128 were rejected as slower at worst with no known use.
+
+> [!NOTE]
+> **Decision:** after the audit, the run also counts the few other characters that join the one before them (conjoining Hangul vowels and finals, two Kirat Rai vowel signs), and is checked before and after normalizing (2026-12-29, the orchestrator's decision, not the owner's; the owner can reverse it). What is stored is then always accepted by a second cleaning, and the harness and the server agree. Ordinary Korean text is not affected. A test compares the set with the Unicode data of the runtime, so a Node upgrade that brings a new character of this kind fails the suite.
+
+> [!NOTE]
+> **Decision:** `sanitizeText` deletes before it converts line endings and normalizes (2026-12-29, the owner's decision, with the plan), so a deleted character no longer keeps apart a letter and its mark, or a CR and its LF, and the same text no longer has two hashes that way. A stored document that held such a character would get a new hash if uploaded again; stored documents are left alone. The cleaned text of the 11 evaluation documents is identical before and after, so their hashes and past results stand.
+
+> [!NOTE]
+> **Decision:** an email, a filename or a profile name whose trimmed length is over 4 times the field's limit is refused before it is normalized, with the same length message (2026-12-29, the owner's decision, with the plan). The rate limiter and the passwords were already bounded and did not change.
+
+> [!NOTE]
+> **Decision:** the API contract goes from 0.7.0 to 0.7.1, because clients can receive a new 400 message (2026-12-29, the owner's decision, with the plan).
 
 > [!NOTE]
 > **Decision (D5):** an upload creates the document and its first index and answers 202; a missing `chunkSize` or `embeddingModel` comes from the default profile through the resolver (2026-11-27, the owner's decision). `POST /v1/documents/:id/indexes` answers 202 for a new index, 200 for one that is queued, indexing or ready (nothing is built, no cap is looked at), and 202 for a failed one, which is queued again with the same id and counts as a build.

@@ -97,13 +97,15 @@ export const createDocumentService = async (userId: string, documentData: Create
         throw new AppError(409, LIMIT_REACHED_MESSAGE);
     }
 
+    // may refuse the text (400), before anything is stored or a build is counted
     const text = sanitizeText(documentData.text);
 
     if (text === "") {
         throw new AppError(400, NO_TEXT_MESSAGE);
     }
 
-    // cleaning never makes a text longer apart from a few characters that Unicode normalization splits in two
+    // Unicode normalization can lengthen a text: it splits some characters, one UTF-16 unit into as many as three, so the
+    // limit is checked again on what would be stored
     if (text.length > MAX_DOCUMENT_CHARACTERS) {
         throw new AppError(400, "Validation error", [`Text cannot have more than ${MAX_DOCUMENT_CHARACTERS} characters`]);
     }

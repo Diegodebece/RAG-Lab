@@ -2,6 +2,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import type { ValidationResult } from "joi";
 import { loginUserSchema } from "../../src/v1/validators/auth.validator.js";
+import { HOSTILE_MARKS, HOSTILE_TIME_BOUND_MS } from "../hostileMarks.js";
 
 // validated the way validateBodyMiddleware does it: every problem is collected, not only the first
 const validate = (body: unknown): ValidationResult => loginUserSchema.validate(body, { abortEarly: false });
@@ -73,6 +74,30 @@ describe("the login schema: email", () => {
 
     it("rejects a 90,000-character email", () => {
         assert.deepEqual(refusedFields(validate({ email: `${"a".repeat(90_000)}@example.com`, password: "x" })), ["email"]);
+    });
+
+    it("rejects a long run of combining marks in the wrong order quickly, with the length message", () => {
+        const started = performance.now();
+
+        const result = validate({ email: `${HOSTILE_MARKS}@example.com`, password: "x" });
+
+        const elapsed = performance.now() - started;
+        assert.ok(elapsed < HOSTILE_TIME_BOUND_MS, `it took ${elapsed} ms`);
+        assert.deepEqual(result.error?.details.map((detail) => detail.message), ["Email cannot have more than 254 characters"]);
+    });
+
+    it("accepts a decomposed email that fits 254 characters only once composed", () => {
+        // 32 accented letters are the 64 bytes a local part may have once composed; the domain brings the address to 254
+        const local = char(0xe9).repeat(32);
+        const composed = `${local}@${"b".repeat(63)}.${"c".repeat(63)}.${"d".repeat(63)}.${"e".repeat(25)}.com`;
+        const decomposed = composed.normalize("NFD");
+        assert.equal(composed.length, 254);
+        assert.equal(decomposed.length, 286);
+
+        const result = validate({ email: decomposed, password: "x" });
+
+        assert.equal(result.error, undefined);
+        assert.equal(result.value.email, composed);
     });
 
     it("rejects an email with a null byte or a line break", () => {

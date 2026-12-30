@@ -208,7 +208,7 @@ Known facts:
   "Given a question about a document, retrieve the passages of the document that answer the question", and for a web
   search, "Given a web search query, retrieve relevant passages that answer the query" (the card's own example). The
   documents are not re-indexed and get no prefix.
-- RAG Web's chunker collapses all whitespace, so paragraph boundaries are lost. Layer 4 keeps RAG Web's `chunkText` as it is (whole words, whitespace collapsed, no overlap), so no evaluated value changed, but the stored document text keeps its line breaks (cleaned to NFC and `\n`; since 2026-12-29, the owner's decision, a vertical tab, form feed or next line that was all that separated two words becomes a line feed, and documents already stored are left alone), so E1 can build paragraph- and sentence-aware indexes from it later without uploading again. Chunk offsets and a `chunker` column for such indexes are for E1.
+- RAG Web's chunker collapses all whitespace, so paragraph boundaries are lost. Layer 4 keeps RAG Web's `chunkText` as it is (whole words, whitespace collapsed, no overlap), so no evaluated value changed, but the stored document text keeps its line breaks (cleaned to NFC and `\n`; since 2026-12-29, the owner's decision, a vertical tab, form feed or next line that was all that separated two words becomes a line feed, and documents already stored are left alone), so E1 can build paragraph- and sentence-aware indexes from it later without uploading again. Since 2026-12-29 (the owner's decision) a text with more than 30 combining marks in a row is refused, because a long run of them can make Unicode normalization very slow. Chunk offsets and a `chunker` column for such indexes are for E1.
 
 To measure, retrieval first (cheap, embeddings only), then full answers on the best candidates:
 
@@ -518,7 +518,10 @@ The skills were copied from RAG Web unchanged, except for these changes:
   user and document text filtered and fenced as JSON data with `<` escaped and never in the system message, no tools, a
   prompt budget checked before admission, the strict chat wrapper and its one bounded read of an error body, the answer
   returned as written with a warning for links, a shared question limiter, a fixed message for a body that is not JSON,
-  cut unknown keys, the client-gone check and the model warm-up.
+  cut unknown keys, the client-gone check and the model warm-up;
+- with the bound on Unicode normalization (2026-12-29) the validator skill gained: client text is never normalized before
+  its length or its runs are bounded (short fields through one rule, `normalizedStringRule`, with its template), and the
+  service skill gained the run check of the text cleaning.
 
 `CLAUDE.md` is RAG Web's standards with a RAG Lab section on top: the loops, the approval gates, GitHub, private
 data and the hooks.
