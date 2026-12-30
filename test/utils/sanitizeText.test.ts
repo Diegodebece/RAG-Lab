@@ -2,7 +2,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { sanitizeText } from "../../src/v1/utils/sanitizeText.util.js";
 import { AppError } from "../../src/v1/utils/appError.util.js";
-import { HOSTILE_MARKS, HOSTILE_TIME_BOUND_MS } from "../hostileMarks.js";
+import { HOSTILE_BRIDGED_RUNS, HOSTILE_JOINERS, HOSTILE_MARKS, HOSTILE_TIME_BOUND_MS } from "../hostileMarks.js";
 
 // U+FEFF, made from its number so that no invisible character has to appear in this file
 const BYTE_ORDER_MARK = String.fromCodePoint(0xfeff);
@@ -81,8 +81,58 @@ const assertRefusedForItsMarks = (input: string, name?: string): void => {
     }, name);
 };
 
-// text people write: each one has marks, none has more than 30 in a row
+const refusedQuickly = (input: string): void => {
+    const started = performance.now();
+    let thrown: unknown = null;
+
+    try {
+        sanitizeText(input);
+    } catch (error) {
+        thrown = error;
+    }
+
+    const elapsed = performance.now() - started;
+    assert.ok(elapsed < HOSTILE_TIME_BOUND_MS, `it took ${elapsed} ms`);
+    assert.ok(thrown instanceof AppError, "it is refused");
+    assert.equal(thrown.message, MARKS_MESSAGE);
+};
+
+const hex = (codePoint: number): string => `U+${codePoint.toString(16).toUpperCase().padStart(4, "0")}`;
+
+// The characters that can join the one before them, taken from the Unicode data of the runtime: every character that comes
+// after the first in some NFD form, and every character whose NFD form starts with one of those
+const joiningCodePoints = (): number[] => {
+    const forms: [codePoint: number, decomposed: number[]][] = [];
+    const after = new Set<number>();
+
+    for (let codePoint = 0; codePoint <= 0x10ffff; codePoint++) {
+        if (codePoint >= 0xd800 && codePoint <= 0xdfff) {
+            continue;
+        }
+
+        const decomposed = [...String.fromCodePoint(codePoint).normalize("NFD")].map((character) => character.codePointAt(0) ?? 0);
+        forms.push([codePoint, decomposed]);
+        decomposed.slice(1).forEach((later) => after.add(later));
+    }
+
+    const startingWithOne = forms.filter(([, decomposed]) => after.has(decomposed[0])).map(([codePoint]) => codePoint);
+
+    return [...new Set([...after, ...startingWithOne])].sort((first, second) => first - second);
+};
+
+const HANGUL_VOWEL = String.fromCodePoint(0x1161);
+// U+0344 is one mark that NFC writes as two, and U+0958 a letter that NFC writes as a letter and a mark
+const DIALYTIKA_TONOS = String.fromCodePoint(0x344);
+const DEVANAGARI_QA = String.fromCodePoint(0x958);
+// ten ordinary Korean syllables, half of them with a final consonant, twice, with no space between them
+const KOREAN_SYLLABLES = String.fromCodePoint(0xc548, 0xb155, 0xd558, 0xc138, 0xc694, 0xbc18, 0xac11, 0xc2b5, 0xb2c8, 0xb2e4).repeat(2);
+
+// text people write: each one has marks or other characters that join, none has more than 30 in a row
 const TEXTS_WITH_MARKS: [name: string, input: string][] = [
+    ["a decomposed Korean sentence", `${KOREAN_SYLLABLES} ${String.fromCodePoint(0xd55c, 0xad6d, 0xb9d0)}`.normalize("NFD")],
+    // how people stretch a word: the compatibility vowel does not join the one before it
+    ["a syllable stretched with 40 compatibility vowels U+314F", String.fromCodePoint(0xc544) + String.fromCodePoint(0x314f).repeat(40)],
+    ["a Kirat Rai text with U+16D67", String.fromCodePoint(0x16d45, 0x16d67, 0x20, 0x16d52, 0x16d67, 0x16d56, 0x16d63)],
     ["decomposed Vietnamese", String.fromCodePoint(0x54, 0x69, 0x1ebf, 0x6e, 0x67, 0x20, 0x56, 0x69, 0x1ec7, 0x74).normalize("NFD")],
     ["pointed Hebrew", String.fromCodePoint(0x5e9, 0x5c1, 0x5b8, 0x5dc, 0x5d5, 0x5b9, 0x5dd)],
     ["vocalized Arabic", String.fromCodePoint(0x628, 0x650, 0x633, 0x652, 0x645, 0x650, 0x20, 0x631, 0x628, 0x651, 0x64e)],
@@ -235,19 +285,7 @@ describe("sanitizeText: a run of combining marks", () => {
 
     // normalizing a long run of marks in the wrong order takes time that grows with the square of its length
     it("refuses a long run of marks in the wrong order quickly", () => {
-        const started = performance.now();
-        let thrown: unknown = null;
-
-        try {
-            sanitizeText(HOSTILE_MARKS);
-        } catch (error) {
-            thrown = error;
-        }
-
-        const elapsed = performance.now() - started;
-        assert.ok(elapsed < HOSTILE_TIME_BOUND_MS, `it took ${elapsed} ms`);
-        assert.ok(thrown instanceof AppError, "it is refused");
-        assert.equal(thrown.message, MARKS_MESSAGE);
+        refusedQuickly(HOSTILE_MARKS);
     });
 
     it("accepts a run of exactly 30 marks", () => {
@@ -278,4 +316,56 @@ describe("sanitizeText: a run of combining marks", () => {
             assert.equal(sanitizeText(input), input.normalize("NFC"));
         });
     }
+});
+
+describe("sanitizeText: characters that join the one before them", () => {
+    // a future Unicode version with a new character of this kind fails here instead of opening the hole again
+    it("refuses 31 in a row of every character that the runtime's Unicode data says can join", () => {
+        const joining = joiningCodePoints();
+        assert.ok(joining.includes(0x301) && joining.includes(0x1161) && joining.includes(0x11a8), "the collection is not empty");
+
+        const notRefused = joining.filter((codePoint) => {
+            try {
+                sanitizeText(`a${String.fromCodePoint(codePoint).repeat(31)}`);
+                return true;
+            } catch (error) {
+                return !(error instanceof AppError && error.message === MARKS_MESSAGE);
+            }
+        });
+
+        assert.equal(notRefused.length, 0, `${notRefused.length} of ${joining.length} are not refused: ${notRefused.map(hex).join(" ")}`);
+    });
+
+    it("counts two short runs bridged by a Hangul vowel as one: 16 marks, U+1161, 16 marks", () => {
+        assertRefusedForItsMarks(`a${ACUTE.repeat(16)}${HANGUL_VOWEL}${ACUTE.repeat(16)}`);
+    });
+
+    it("refuses 40,000 times U+16D68 quickly", () => {
+        refusedQuickly(HOSTILE_JOINERS);
+    });
+
+    it("refuses runs of 30 U+16D68 bridged by U+1161 quickly", () => {
+        refusedQuickly(HOSTILE_BRIDGED_RUNS);
+    });
+});
+
+describe("sanitizeText: a run that NFC makes longer", () => {
+    it("refuses 16 times U+0344 after a letter: 16 marks as typed, 31 once normalized", () => {
+        assertRefusedForItsMarks(`a${DIALYTIKA_TONOS.repeat(16)}`);
+    });
+
+    it("refuses U+0958 followed by 30 marks: NFC writes it as a letter and one more mark", () => {
+        assertRefusedForItsMarks(`${DEVANAGARI_QA}${ACUTE.repeat(30)}`);
+    });
+
+    it("counts the normalized text by the same rule: runs of U+0344 bridged by U+1161", () => {
+        assertRefusedForItsMarks(`a${DIALYTIKA_TONOS.repeat(8)}${HANGUL_VOWEL}${DIALYTIKA_TONOS.repeat(8)}`);
+    });
+
+    it("accepts 15 times U+0344 after a letter, and accepts its own output again unchanged", () => {
+        const cleaned = sanitizeText(`a${DIALYTIKA_TONOS.repeat(15)}`);
+
+        assert.equal(cleaned, `a${DIALYTIKA_TONOS.repeat(15)}`.normalize("NFC"));
+        assert.equal(sanitizeText(cleaned), cleaned);
+    });
 });

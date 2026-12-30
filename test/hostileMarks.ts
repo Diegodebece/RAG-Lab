@@ -5,3 +5,11 @@
 export const HOSTILE_MARKS = `a${String.fromCodePoint(0x301).repeat(20_000)}${String.fromCodePoint(0x316).repeat(20_000)}`;
 
 export const HOSTILE_TIME_BOUND_MS = 1000;
+
+// U+16D68, a Kirat Rai vowel sign, is not a mark (\p{M}) and decomposes into two of U+16D67, which join what is before them:
+// a run of it is quadratic too (80,000 units here)
+export const HOSTILE_JOINERS = String.fromCodePoint(0x16d68).repeat(40_000);
+
+// runs of 30 of it, each after the Hangul vowel U+1161, which joins what is before it as well: no run of U+16D68 is over
+// the limit, and together they are one run (about 100,000 units)
+export const HOSTILE_BRIDGED_RUNS = `${String.fromCodePoint(0x1161)}${String.fromCodePoint(0x16d68).repeat(30)}`.repeat(1640);
