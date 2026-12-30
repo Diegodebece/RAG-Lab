@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: RAG Lab API
-  version: 0.7.0
+  version: 0.7.1
   description: |
     The API contract of RAG Lab for the frontend. Layer 1 (Foundations) added the health check; layer 2 (Accounts and
     authentication) added login, logout and the user endpoints; layer 3 (Configuration as data) added the
@@ -1009,9 +1009,12 @@ paths:
         server never receives or parses a file, only `{ filename, text }`. `chunkSize` and `embeddingModel` are
         optional, and a missing one comes from the default profile.
 
-        The text is cleaned before it is stored: invalid UTF-16 halves become U+FFFD, it is normalized to Unicode
-        NFC, line breaks become `\n`, control characters (except tab and line feed) and the byte order mark are
-        removed, and the ends are trimmed. One case differs: a run of vertical tabs (U+000B), form feeds (U+000C)
+        The text is cleaned before it is stored, in this order: invalid UTF-16 halves become U+FFFD, control
+        characters (except tab and line breaks) and the byte order mark are removed, line breaks become `\n`, it is
+        normalized to Unicode NFC, and the ends are trimmed. A long run of combining marks can make Unicode
+        normalization very slow, so the run is bounded: a text with more than 30 combining marks in a row (counting
+        with them the few other characters that join the one before them), as sent or once normalized, is a 400
+        "The text has more than 30 combining marks in a row". One case differs: a run of vertical tabs (U+000B), form feeds (U+000C)
         or next line characters (U+0085) with no whitespace on either side becomes one line feed, so that two words
         stay apart (the other removed characters do not count as neighbors). Line breaks stay in the stored text.
         Invisible characters such as zero-width spaces, direction marks and tag characters are not removed at this
@@ -1024,7 +1027,7 @@ paths:
         Limits, checked in this order. Per user, 5 uploads per minute by default, every request counted, the refused
         ones too, before the body is read (429). The body is read up to 3 bytes per allowed character plus 16 kB (413).
         Then the body is validated (400). Then: the user's documents (`documents.maxPerUser`, 3 by default, 409); the
-        text has some readable text (400); builds in progress for the user (`indexes.maxActivePerUser`, 1 by default,
+        run of combining marks (400); the text has some readable text (400); builds in progress for the user (`indexes.maxActivePerUser`, 1 by default,
         409); builds accepted for the user in the last 24 hours, uploads included, deletions not given back
         (`indexes.maxBuildsPerDay`, 6 by default, 429); builds accepted from all users in the last 24 hours
         (`indexes.maxBuildsPerDayTotal`, 100 by default, 429); builds waiting in the queue, all users together (503);
@@ -1077,8 +1080,9 @@ paths:
           description: |
             The body does not pass validation ("Validation error", with `details`: a filename that is empty, too long or
             has control or text-direction characters, a text that is missing, not a string or too long, a setting
-            outside its cap, an unknown field), or the text has no readable text after cleaning ("The document has no
-            readable text", no `details`), or it is too long after cleaning ("Validation error", with `details`). A body
+            outside its cap, an unknown field), or the text has too long a run of combining marks ("The text has more
+            than 30 combining marks in a row", no `details`), or it has no readable text after cleaning ("The document
+            has no readable text", no `details`), or it is too long after cleaning ("Validation error", with `details`). A body
             that is not valid JSON is also a 400, "The request body is not valid JSON", with no `details`.
           content:
             application/json:
@@ -1093,6 +1097,9 @@ paths:
                 noReadableText:
                   value:
                     message: The document has no readable text
+                tooManyCombiningMarks:
+                  value:
+                    message: The text has more than 30 combining marks in a row
         "401":
           $ref: "#/components/responses/Unauthorized"
         "409":
