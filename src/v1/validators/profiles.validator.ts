@@ -1,6 +1,7 @@
 import Joi from "joi";
 import { PROFILE_NAME_MAX_LENGTH } from "../config/configuration.config.js";
 import { settingsSchema } from "./configuration.validator.js";
+import { normalizedStringRule } from "./normalizedString.validator.js";
 import type { SettingsInput } from "./configuration.validator.js";
 
 export interface CreateProfileInput {
@@ -31,7 +32,7 @@ const READABLE_CHARACTER = /[\p{L}\p{N}\p{S}\p{P}]/u;
 // space at the ends, so the order of the replacement and the trim does not change the result), so two spellings of the
 // same text are one name. Joi counts UTF-16 code units, so a name with characters outside the basic plane (an emoji)
 // may be refused a little before the table's limit of 100 characters; it is never accepted past it.
-const nameRule = Joi.string().normalize("NFC").replace(SPACE_SEPARATOR, " ").trim().max(PROFILE_NAME_MAX_LENGTH)
+const nameRule = normalizedStringRule(PROFILE_NAME_MAX_LENGTH).replace(SPACE_SEPARATOR, " ")
     .pattern(INVISIBLE_CHARACTER, { invert: true })
     .pattern(READABLE_CHARACTER, "readable")
     .messages({

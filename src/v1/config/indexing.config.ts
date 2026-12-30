@@ -27,3 +27,7 @@ export const MODEL_PROBE_TIMEOUT_MS = 2000;
 
 // the longest filename of a document, in characters (the documents table checks the same number)
 export const FILENAME_MAX_LENGTH = 255;
+
+// the most combining marks a document's text may have in a row: the number of Unicode's Stream-Safe Text Format (UAX #15).
+// Normalization takes quadratic time on a long run of marks, so a text with a longer one is refused. A constant, not a setting
+export const MAX_COMBINING_MARKS_IN_A_ROW = 30;

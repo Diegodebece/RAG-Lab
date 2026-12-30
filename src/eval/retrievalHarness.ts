@@ -4,6 +4,7 @@ import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { CONFIGURATION_VERSION, SETTING_CAPS } from "../v1/config/configuration.config.js";
 import { listInstalledModelDigestsService } from "../v1/services/ollama.service.js";
+import { AppError } from "../v1/utils/appError.util.js";
 import { chunkText } from "../v1/utils/chunkText.util.js";
 import { hashSnapshotText, toCanonicalJson } from "../v1/utils/configurationSnapshot.util.js";
 import { describeError } from "../v1/utils/describeError.util.js";
@@ -270,7 +271,18 @@ const prepare = async (options: RetrievalSweepOptions): Promise<Prepared> => {
     const documents = new Map<string, PreparedDocument>();
 
     for (const [name, raw] of texts) {
-        const text = cleanText(raw ?? "");
+        let text: string;
+
+        // the server's own refusals of a text; its message says why and repeats none of the text
+        try {
+            text = cleanText(raw ?? "");
+        } catch (error) {
+            if (!(error instanceof AppError)) {
+                throw error;
+            }
+
+            return stop(`The document ${name} cannot be used: ${error.message}`);
+        }
 
         if (text === "") {
             return stop(`The document ${name} has no readable text`);
